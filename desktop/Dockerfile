@@ -19,10 +19,8 @@ RUN gcc -shared -fPIC -O2 -Wall -Werror -o /src/im-keysync.so /src/im-keysync.c 
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="GoldCage" \
-      org.opencontainers.image.description="GoldCage 金丝笼：免费、源码公开的 Claude 隔离桌面方案。作者 jidouqie，欢迎抖音关注「吉豆茄」。" \
-      org.opencontainers.image.authors="jidouqie" \
-      org.opencontainers.image.source="https://github.com/jidouqie/goldcage" \
-      org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
+      org.opencontainers.image.description="Claude 隔离桌面" \
+      org.opencontainers.image.source="https://github.com/chemmhi/goldcage"
 
 ARG CLAUDE_KEY_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
 
@@ -95,17 +93,9 @@ COPY root/ /
 RUN find /custom-cont-init.d /usr/local/bin /defaults/startwm.sh -type f \
         -exec sed -i 's/\r$//' {} + -exec chmod 755 {} +
 
-# 网页客户端的两份副本（40-notice 启动时选用其中一份）：
-# - web-fixed：在页面最前面固定像素密度，浏览器拖到不同显示器上时，远程桌面的分辨率和界面大小保持不变
-# - web-notice：web-fixed 再加上顶部署名条（GoldCage · jidouqie · 抖音「吉豆茄」），作者模式之外使用
-# 交互式终端的署名：bash.bashrc 读取 /etc/profile.d/zz-notice.sh（启用时才存在）
+# 固定网页客户端的像素密度，保持跨显示器时的分辨率与界面大小一致。
 RUN set -eux; \
     cp -a /usr/share/selkies/web /usr/share/selkies/web-fixed; \
-    perl -0pi -e 'BEGIN { local $/; open my $f, "<", "/usr/local/share/notice/dpr-snippet.html" or die; $s = <$f> } s#<head>#<head>$s#' \
+    perl -0pi -e 'BEGIN { local $/; open my $f, "<", "/usr/local/share/desktop/dpr-snippet.html" or die; $s = <$f> } s#<head>#<head>$s#' \
         /usr/share/selkies/web-fixed/index.html; \
-    grep -q '/\*dpr\*/' /usr/share/selkies/web-fixed/index.html; \
-    cp -a /usr/share/selkies/web-fixed /usr/share/selkies/web-notice; \
-    perl -0pi -e 'BEGIN { local $/; open my $f, "<", "/usr/local/share/notice/web-snippet.html" or die; $s = <$f> } s#</body>#$s</body>#' \
-        /usr/share/selkies/web-notice/index.html; \
-    grep -q gc-notice /usr/share/selkies/web-notice/index.html; \
-    printf '\n[ -r /etc/profile.d/zz-notice.sh ] && . /etc/profile.d/zz-notice.sh\n' >> /etc/bash.bashrc
+    grep -q '/\*dpr\*/' /usr/share/selkies/web-fixed/index.html

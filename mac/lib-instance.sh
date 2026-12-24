@@ -13,26 +13,6 @@ INSTANCES_DIR="instances"
 
 fail() { echo; echo "✗ $*"; [ -t 0 ] && { echo "按回车关闭"; read -r; }; exit 1; }
 
-# ---------- 署名声明 ----------
-# GoldCage 由 jidouqie 免费提供（抖音「吉豆茄」）。
-# 作者自用：.env 里 LICENSE_KEY 的 SHA-256 等于下面的值时不显示。其他人请保留署名。
-NOTICE_OWNER_SHA256=2f1792f6f93acdbae1c68d219296b179a6f3851d2bb3b49c6e14f055606a66d7
-# 作者自用：不显示署名声明，也不在桌面放图标
-is_author() {
-  local k
-  k="$(grep -E '^LICENSE_KEY=' .env 2>/dev/null | tail -n1 | cut -d= -f2-)"
-  [ -n "$k" ] && [ "$(printf %s "$k" | shasum -a 256 | cut -d' ' -f1)" = "$NOTICE_OWNER_SHA256" ]
-}
-show_notice() {
-  if is_author; then return 0; fi
-  echo
-  echo "────────────────────────────────────────────────────────────"
-  echo " GoldCage 金丝笼 · 免费、源码公开的 Claude 隔离桌面方案"
-  echo " 作者 jidouqie · 欢迎抖音关注「吉豆茄」"
-  echo " 源码：https://github.com/jidouqie/goldcage"
-  echo "────────────────────────────────────────────────────────────"
-}
-
 instance_list() {
   echo default
   local d
@@ -292,7 +272,7 @@ start_instance() {
 # ---------- 桌面图标 ----------
 # 第一次启动成功后，在桌面放一个「GoldCage 金丝笼」小程序，双击直接用 Chrome 的独立窗口打开桌面网页
 # （Docker Desktop 开机自启、容器常驻后台，所以不经过脚本）。端口变了会自动更新；
-# 用户自己删掉后不再放回（默认实例的 .env 里记 DESKTOP_SHORTCUT=1）；作者自用时不放。
+# 用户自己删掉后不再放回（默认实例的 .env 里记 DESKTOP_SHORTCUT=1）。
 # shellcheck disable=SC2016  # 生成的小程序里 $URL 要原样保留
 desktop_app_script() {
   printf '%s\n' '#!/bin/bash' \
@@ -305,7 +285,6 @@ desktop_app_script() {
 ensure_desktop_app() {
   local app="$HOME/Desktop/GoldCage 金丝笼.app" exe port want img saved="$ENV_FILE" isnew=1
   [ -d "$HOME/Desktop" ] || return 0
-  if is_author; then return 0; fi
   exe="$app/Contents/MacOS/GoldCage"
   ENV_FILE=.env
   port="$(get_env DESKTOP_PORT)"

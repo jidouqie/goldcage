@@ -3,12 +3,11 @@
 <head>
 <meta charset="utf-8">
 <title>GoldCage</title>
-<meta name="claude:search" content="GoldCage 项目主页：一个在 Docker 里运行、预装 Claude 桌面版、Claude Code 和 Chrome 的隔离 Linux 桌面。页面介绍它装了什么、各层怎么隔离、可选的 hostrun 宿主机通道、快速部署步骤和已知限制。酒红底色配黄铜金，头图是关在金丝鸟笼里的橙发角色。类似开源软件的落地页。">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="在 Docker 里运行的隔离 Linux 桌面，预装 Claude 桌面版、Claude Code 和 Chrome；全部流量经宿主机代理，代理断开即断网。源码公开，非商用许可。">
+<meta name="description" content="在 Docker 里运行的隔离 Linux 桌面，预装 Claude 桌面版、Claude Code 和 Chrome；全部流量经宿主机代理，代理断开即断网。">
 <meta property="og:title" content="GoldCage">
 <meta property="og:description" content="在 Docker 里运行的隔离 Linux 桌面，预装 Claude 桌面版、Claude Code 和 Chrome；全部流量经宿主机代理，代理断开即断网。">
-<meta property="og:image" content="https://jidouqie.github.io/goldcage/assets/og.jpg">
+<meta property="og:image" content="assets/og.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="assets/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
@@ -54,15 +53,12 @@ nav .links a:hover,nav .links a:focus-visible{color:var(--gold2)}
 .btn.main{background:var(--ord);color:#2a0a04}
 .btn.ghost{border:1.5px solid var(--gold);color:var(--gold2)}
 .btn:focus-visible,button:focus-visible{outline:3px solid var(--gold2);outline-offset:3px}
-.fine{font-size:13px;color:var(--mute);margin-top:18px}
-.credit{position:absolute;z-index:1;right:max(5vw,16px);bottom:14px;font-size:13px;color:var(--mute);max-width:46ch;text-align:right}
 @media(max-width:760px){
  .hero{min-height:0;display:block;padding:0}
  .hero picture{position:relative;display:block;height:58vh;max-height:600px}
  .hero picture img{object-position:50% 28%}
  .hero::after{background:linear-gradient(0deg,var(--bg) 0%,transparent 28%);height:58vh;max-height:600px}
  .hero .copy{margin-top:-28px;padding:0 16px 36px;max-width:none}
- .credit{position:static;text-align:left;padding:0 16px 24px;max-width:none}
 }
 
 /* figures */
@@ -124,9 +120,6 @@ nav .links a:hover,nav .links a:focus-visible{color:var(--gold2)}
 .lim p{color:var(--mute);margin-top:6px}
 .more{margin-top:30px}
 
-footer{border-top:1px solid var(--line);color:var(--mute);font-size:14px}
-footer .wrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:24px}
-footer h3{font-size:16px;margin-bottom:6px}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
 </head>
@@ -135,11 +128,11 @@ footer h3{font-size:16px;margin-bottom:6px}
 <nav>
  <a class="brand" href="#top"><img src="assets/avatar.png" alt="" width="34" height="34">GoldCage</a>
  <div class="links">
-  <a class="opt" href="#inside">笼子里有什么</a>
+  <a class="opt" href="#inside">预装应用</a>
   <a class="opt" href="#isolation">怎么隔离</a>
   <a href="#start">快速开始</a>
   <a class="opt" href="#limits">已知限制</a>
-  <a href="https://github.com/jidouqie/goldcage">GitHub</a>
+  <a href="https://github.com/chemmhi/goldcage">GitHub</a>
  </div>
 </nav>
 
@@ -151,16 +144,14 @@ footer h3{font-size:16px;margin-bottom:6px}
  <div class="wrap" style="width:100%">
   <div class="copy">
    <h1>GoldCage</h1>
-   <p class="sub">给 Claude 一只金丝笼</p>
-   <p class="lead">在 Docker 里运行的隔离 Linux 桌面。Claude 桌面版、Claude Code 和 Chrome 都住在笼子里：时区、语言、网络出口固定不变，全部流量经宿主机代理出去，代理一断就断网。你在浏览器里打开 <code>127.0.0.1:3000</code> 就能使用。</p>
+   <p class="sub">Claude 隔离桌面</p>
+   <p class="lead">在 Docker 里运行的隔离 Linux 桌面。预装 Claude 桌面版、Claude Code 和 Chrome。时区、语言、网络出口固定不变，全部流量经宿主机代理出去，代理一断就断网。你在浏览器里打开 <code>127.0.0.1:3000</code> 就能使用。</p>
    <div class="cta">
     <a class="btn main" href="#start">快速开始</a>
-    <a class="btn ghost" href="https://github.com/jidouqie/goldcage">查看源码</a>
+    <a class="btn ghost" href="https://github.com/chemmhi/goldcage">查看源码</a>
    </div>
-   <p class="fine">免费、源码公开。作者 jidouqie，欢迎抖音关注「吉豆茄」。主要在 macOS（Apple 芯片）上测试。</p>
   </div>
  </div>
- <p class="credit">形象：Claude 大小姐 · 金丝笼（AI 生成），基于 ZipZipPipe「Claude娘」二创</p>
 </header>
 
 <section class="figs band" aria-label="关键数字">
@@ -182,7 +173,7 @@ footer h3{font-size:16px;margin-bottom:6px}
 
 <section class="arch band" id="isolation">
  <div class="wrap">
-  <h2>笼子怎么关</h2>
+  <h2>隔离架构</h2>
   <p class="lead">两个容器分工：网关容器握着网络，桌面容器没有网卡，也没有改网络的权限。容器看到的只是 Docker 的虚拟机，而不是你的电脑。</p>
   <div class="dia" role="img" aria-label="架构图：宿主机里运行 Docker Desktop 虚拟机，虚拟机中有 net 网关容器和 desktop 桌面容器">
    <div class="tag">你的电脑（宿主机）</div>
@@ -241,26 +232,10 @@ footer h3{font-size:16px;margin-bottom:6px}
   <h2>已知限制</h2>
   <p class="lead">GoldCage 防的是 Claude 和它打开的网页通过常见途径读到你电脑的硬件、网络和地区特征。它不是防御恶意代码的沙箱。</p>
   <div class="lim" id="lim"></div>
-  <p class="more"><a href="https://github.com/jidouqie/goldcage/blob/main/docs/architecture.md">完整的技术架构与安全模型 →</a></p>
+  <p class="more"><a href="https://github.com/chemmhi/goldcage/blob/main/docs/architecture.md">完整的技术架构与安全模型 →</a></p>
  </div>
 </section>
 
-<footer class="band">
- <div class="wrap">
-  <div>
-   <h3>许可</h3>
-   <p>GoldCage 的代码、脚本和文档采用 <a href="https://github.com/jidouqie/goldcage/blob/main/LICENSE">PolyForm Noncommercial 1.0.0</a>：可以免费用于个人、学习、研究和非营利用途，禁止商用。Copyright © 2026 jidouqie。</p>
-  </div>
-  <div>
-   <h3>形象素材</h3>
-   <p>「Claude 大小姐 · 金丝笼」由 jidouqie 用 AI 生成，形象基于 ZipZipPipe 的「Claude娘」二创。图片不包含在代码许可证里。</p>
-  </div>
-  <div>
-   <h3>声明</h3>
-   <p>GoldCage 是社区项目，与 Anthropic 和 Google 无关。Claude 是 Anthropic 的商标，Chrome 是 Google 的商标。镜像里的第三方软件各自遵循其许可证和服务条款。</p>
-  </div>
- </div>
-</footer>
 
 <script>
 {
@@ -271,7 +246,7 @@ const apps=[
  ["Claude Code","原生命令行版，装在数据卷里自己更新；桌面图标一键带 --chrome 启动。"],
  ["Chrome 与 Claude in Chrome","托管策略自动安装官方插件，锁定英文界面，禁止同步偏好设置。"],
  ["Claude Duet","桌面上的独立网页应用入口。"],
- ["一键升级","桌面图标 Update Claude 或终端里的 box-update，同时检查桌面版、命令行版、Chrome 和插件；后台每天自动检查一次。"],
+ ["一键升级","桌面图标 Update Claude 或终端里的 box-update，同时检查桌面版、命令行版、Chrome 和插件。"],
  ["中文输入","中文用你电脑上的输入法打；内置 keysync 模块，减少远程桌面的错字和丢字。"],
  ["一机多开","双击 new-instance 新建一套：独立的端口、数据卷和身份，可以各登录一个账号，各走各的代理端口。"]
 ];

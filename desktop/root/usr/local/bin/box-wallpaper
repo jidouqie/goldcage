@@ -1,7 +1,7 @@
 #!/bin/bash
 # 设置桌面壁纸（由自启动项在登录时调用）。
 #   box-wallpaper IMG          只在用户没有自己换过壁纸时设置（未设置、XFCE 默认壁纸或本项目的壁纸）
-#   box-wallpaper --force IMG  每次都设置（非作者模式的署名壁纸）
+#   box-wallpaper --force IMG  强制设置指定壁纸
 FORCE=0; [ "${1:-}" = "--force" ] && { FORCE=1; shift; }
 IMG="${1:-/usr/share/backgrounds/desktop/wallpaper.jpg}"
 [ -r "$IMG" ] || exit 0

@@ -169,14 +169,6 @@ function Get-Browser {
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 }
 
-# 作者自用（.env 里 LICENSE_KEY 的 SHA-256 对得上）：不显示署名声明，也不在桌面放图标
-function Test-AuthorMode {
-    $k = Get-EnvValue 'LICENSE_KEY'
-    if (-not $k) { return $false }
-    $kh = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($k)) | ForEach-Object { $_.ToString('x2') })
-    return ($kh -eq '2f1792f6f93acdbae1c68d219296b179a6f3851d2bb3b49c6e14f055606a66d7')
-}
-
 # 和 Mac 版一样用独立的应用窗口打开，并且最大化（桌面分辨率跟着窗口走）：优先 Chrome，其次 Edge（Windows 10/11 自带），都没有时用默认浏览器
 function Open-Desktop([string]$url) {
     $browser = Get-Browser
@@ -188,10 +180,9 @@ function Open-Desktop([string]$url) {
 
 # 桌面图标「GoldCage 金丝笼」：第一次启动成功后放一个，双击直接用浏览器的独立窗口打开桌面网页
 # （Docker Desktop 开机自启、容器常驻后台，所以不经过脚本）。项目搬家、端口或浏览器变了会自动更新；
-# 用户自己删掉后不再放回（.env 里记 DESKTOP_SHORTCUT=1）；作者自用时不放
+# 用户自己删掉后不再放回（.env 里记 DESKTOP_SHORTCUT=1）
 function Update-DesktopShortcut([string]$url) {
     try {
-        if (Test-AuthorMode) { return }
         $browser = Get-Browser
         if (-not $browser) { return }
         $desk = [Environment]::GetFolderPath('Desktop')
@@ -297,13 +288,6 @@ function Start-Box {
     Open-Desktop $url
     Write-Host "GoldCage 已启动：$url（建议用 Chrome 或 Edge 打开，剪贴板才能双向使用）" -ForegroundColor Green
     Update-DesktopShortcut $url
-    # 署名声明：GoldCage 由 jidouqie 免费提供（抖音「吉豆茄」）；作者自用（LICENSE_KEY 哈希匹配）时不显示
-    if (-not (Test-AuthorMode)) {
-        Write-Host ""
-        Write-Host " GoldCage 金丝笼 · 免费、源码公开的 Claude 隔离桌面方案" -ForegroundColor Yellow
-        Write-Host " 作者 jidouqie · 欢迎抖音关注「吉豆茄」" -ForegroundColor Yellow
-        Write-Host " 源码：https://github.com/jidouqie/goldcage" -ForegroundColor Yellow
-    }
     Start-Sleep -Seconds 5
 }
 
