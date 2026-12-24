@@ -40,6 +40,12 @@
 
 ## 3. 网络层
 
+**网段冲突处理**
+
+`net` 的入口 `proxy/start-net.sh` 在启动和收到 HUP 时读取当前实例的 IPv4 网卡与默认网关。它用 `sing-box format` 规范化配置，交给 `proxy/tun-address.awk` 检查 `tun0` 的 IPv4 网段。发生重叠时从候选 /30 中选取空闲网段，避开已连接的网段和配置中的上游 IPv4 地址。若 Docker 网关不在已有的路由排除范围内，只补上该网关的 /32，供端口映射回包。
+
+运行配置通过 `sing-box check` 后写入容器内存盘 `/run/goldcage/config.json`，原配置只读。热加载时校验失败会继续使用旧配置。首次启动要求 `tun0` 有一个 IPv4 CIDR，地址无法分配时网关会报错，Compose 等待网关健康后才启动桌面。可用 `python3 tools/test-tun.py` 在有 awk 的环境运行网段测试。
+
 **流量路径**：desktop 里任何程序发出的连接 → `tun0`（sing-box，gVisor 协议栈，`auto_route` + `strict_route`）→ SOCKS5 → 宿主机 `host.docker.internal:<端口>` → 宿主机代理 → 互联网。
 
 - **DNS**：`/etc/resolv.conf` 以只读方式挂载为 `1.1.1.1 / 8.8.8.8`。sing-box 劫持所有 DNS 查询，改用 1.1.1.1 的 DoH，并经代理发出；只查 IPv4。只有 `host.docker.internal` 用本地解析。

@@ -252,6 +252,17 @@ open_desktop() {
   else open "http://127.0.0.1:$1"; fi
 }
 
+desktop_ready() {
+  local url="http://127.0.0.1:$1" key headers
+  [ "$(curl --noproxy '*' -s -o /dev/null -m 2 -w '%{http_code}' "$url/")" = 200 ] || return 1
+  # 只验证升级响应，不发送键鼠或桌面设置。部分 curl 在 101 后还会等待最终 HTTP 响应。
+  key="$(openssl rand -base64 16)" || return 1
+  headers="$(curl --noproxy '*' -s -m 2 --http1.1 -I -X GET \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+    -H "Sec-WebSocket-Key: $key" -H "Origin: $url" "$url/api/websockets" || :)"
+  [[ "$headers" == "HTTP/1.1 101 "* ]] && grep -qi '^Sec-WebSocket-Accept:' <<< "$headers"
+}
+
 start_instance() {
   local port img t0 told
   instance_use "$1" || fail "没有这个实例：$1"
@@ -259,7 +270,7 @@ start_instance() {
   echo
   echo "======== 实例 $INSTANCE ========"
   # 容器常驻后台：已经在运行就直接打开窗口
-  if curl -s -o /dev/null -m 2 "http://127.0.0.1:$port"; then
+  if desktop_ready "$port"; then
     echo "实例 $INSTANCE 已在运行，正在打开桌面..."
     open_desktop "$port"
     return 0
@@ -275,11 +286,14 @@ start_instance() {
   apply_dmi_override
   docker volume create "$(get_env DATA_VOLUME)" >/dev/null 2>&1 || true
   legacy_down
-  dc up -d || fail "启动失败，请根据上面的报错排查，或附上这段输出到项目 Issue 反馈"
+  dc up -d || { dc logs --tail 10 net; fail "启动失败，请检查上面的网关日志和端口占用情况"; }
   echo "等待桌面就绪..."
   t0=$SECONDS; told=0
-  while [ $((SECONDS - t0)) -lt 300 ]; do
-    curl -s -o /dev/null -m 2 "http://127.0.0.1:$port" && break
+  until desktop_ready "$port"; do
+    if [ $((SECONDS - t0)) -ge 300 ]; then
+      dc ps
+      fail "实例 $INSTANCE 等待 5 分钟后，http://127.0.0.1:$port/ 首页或 WebSocket 仍不可用。请检查 net 和 desktop 日志。"
+    fi
     sleep 2
     if [ "$told" = 0 ] && [ $((SECONDS - t0)) -gt 30 ]; then
       echo "（新数据卷第一次启动时，要在桌面里装好 Claude Code，网络慢时需要几分钟）"; told=1
