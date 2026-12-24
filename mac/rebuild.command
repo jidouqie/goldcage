@@ -99,7 +99,7 @@ dc up -d --no-build || log "docker compose up 报错，继续检查"
 log "5/6 自检"
 ok=0
 for _ in $(seq 1 90); do
-  if curl -s -o /dev/null "http://127.0.0.1:${PORT}" && \
+  if desktop_ready "$PORT" && \
      [ "$(dc exec -T desktop printenv GTK_IM_MODULE 2>/dev/null)" = keysync ]; then ok=1; break; fi
   sleep 2
 done

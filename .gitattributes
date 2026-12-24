@@ -1,0 +1,3 @@
+proxy/*.sh text eol=lf
+proxy/*.awk text eol=lf
+windows/*.ps1 whitespace=cr-at-eol

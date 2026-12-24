@@ -254,6 +254,30 @@ function Ensure-Identity {
 }
 
 # ---------- 启动 ----------
+# 直接连接本机，避免系统代理干扰。端口上可能有其他 HTTP 服务，还要验证 Selkies 握手。
+function Test-DesktopReady([string]$Url) {
+    $response = $null
+    $ws = $null
+    try {
+        $request = [Net.HttpWebRequest]::Create($Url)
+        $request.Proxy = $null
+        $request.Timeout = 2000
+        $request.AllowAutoRedirect = $false
+        $response = $request.GetResponse()
+        if ([int]$response.StatusCode -ne 200) { return $false }
+        $ws = [Net.WebSockets.ClientWebSocket]::new()
+        $ws.Options.Proxy = $null
+        $uri = [Uri](($Url -replace '^http:', 'ws:') + '/api/websockets')
+        $task = $ws.ConnectAsync($uri, [Threading.CancellationToken]::None)
+        return ($task.Wait(2000) -and $ws.State -eq 'Open')
+    } catch {
+        return $false
+    } finally {
+        if ($ws) { $ws.Dispose() }
+        if ($response) { $response.Dispose() }
+    }
+}
+
 function Start-Box {
     Setup-Dirs $false
     $d = Get-EnvValue 'DATA_DIR'
@@ -281,14 +305,21 @@ function Start-Box {
     if ($legacy) { docker compose -p claudebox down *> $null }
 
     docker compose up -d
-    if ($LASTEXITCODE -ne 0) { Fail "启动失败，请根据上面的报错排查，或附上这段输出到项目 Issue 反馈" }
+    if ($LASTEXITCODE -ne 0) {
+        docker compose logs --tail 10 net
+        Fail "启动失败，请检查上面的网关日志和端口占用情况"
+    }
 
     $port = Get-EnvValue 'DESKTOP_PORT'; if (-not $port) { $port = '3000' }
     $url = "http://127.0.0.1:$port"
     Write-Host "等待桌面就绪..."
     $t0 = Get-Date; $told = $false
-    while (((Get-Date) - $t0).TotalMinutes -lt 5) {
-        try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $url | Out-Null; break } catch { Start-Sleep -Seconds 2 }
+    while (-not (Test-DesktopReady $url)) {
+        if (((Get-Date) - $t0).TotalMinutes -ge 5) {
+            docker compose ps
+            Fail "等待 5 分钟后，$url 首页或 WebSocket 仍不可用。请检查 net 和 desktop 日志。"
+        }
+        Start-Sleep -Seconds 2
         if (-not $told -and ((Get-Date) - $t0).TotalSeconds -gt 30) {
             Write-Host "（新数据卷第一次启动时，要在桌面里装好 Claude Code，网络慢时需要几分钟）" -ForegroundColor DarkGray
             $told = $true
@@ -369,9 +400,7 @@ if (-not (Test-Path -LiteralPath $EnvFile)) { Fail "找不到 .env 配置文件�
 if ($Action -eq 'start') {
     $port = Get-EnvValue 'DESKTOP_PORT'; if (-not $port) { $port = '3000' }
     $url = "http://127.0.0.1:$port"
-    $up = $false
-    try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $url | Out-Null; $up = $true } catch { }
-    if ($up) {
+    if (Test-DesktopReady $url) {
         Write-Host "GoldCage 已在运行，正在打开桌面..."
         Open-Desktop $url
         Update-DesktopShortcut $url
