@@ -16,26 +16,31 @@ CONF_DIR="$HOME/.config/claude-vm-hostrun"
 ALIAS="host"
 HOST_IP="host.docker.internal"
 HOST_USER=""
+HOST_OS="auto"
 SHARE_ROOT=""
 MAPS=()
 MAPS_SET=0
 KEYCHAIN=""
 VM_NAME_ARG=""
 WRITE_CLAUDE_MD=1
+INIT_KEY_ONLY=0
 
 usage() {
   cat <<'EOF'
 用法：box-hostrun-setup [选项]
 
-  --host-user NAME   宿主机登录用户名（宿主机终端运行 whoami 查看）
-  --host-ip HOST     宿主机地址，默认 host.docker.internal
-  --alias NAME       SSH 别名，默认 host
-  --map VM=HOST      共享目录映射（容器路径=宿主机路径），可重复指定；
-                     默认自动读取环境变量中的 /skills 与 /workspace/* 映射
-  --keychain on|off  让宿主机任务可读取 macOS 钥匙串（LaunchAgent 模式）
-  --vm-name NAME     当前容器标识名，默认取主机名
-  --no-claude-md     不写入 ~/.claude/CLAUDE.md 与 skill
-  -h, --help         显示帮助
+  --host-user NAME        宿主机登录用户名（宿主机终端运行 whoami 查看）
+  --host-user-b64 B64     宿主机用户名的 UTF-8 Base64（Windows 中文用户名由脚本传入）
+  --host-ip HOST          宿主机地址，默认 host.docker.internal
+  --host-os auto|macos|windows  宿主机系统，默认 auto 自动识别
+  --alias NAME            SSH 别名，默认 host
+  --map VM=HOST           共享目录映射（容器路径=宿主机路径），可重复指定；
+                          默认自动读取挂载信息中的 /skills 与 /workspace/* 映射
+  --keychain on|off       让宿主机任务可读取 macOS 钥匙串（LaunchAgent 模式）
+  --vm-name NAME          当前容器标识名，默认取主机名
+  --init-key              只生成 SSH 密钥和 ~/.ssh/config 并输出公钥（供宿主机脚本授权用）
+  --no-claude-md          不写入 ~/.claude/CLAUDE.md 与 skill
+  -h, --help              显示帮助
 EOF
 }
 
@@ -49,15 +54,30 @@ while [ $# -gt 0 ]; do
     --alias) need "$@"; ALIAS="$2"; shift 2 ;;
     --host-ip) need "$@"; HOST_IP="$2"; shift 2 ;;
     --host-user) need "$@"; HOST_USER="$2"; shift 2 ;;
+    --host-user-b64)
+      need "$@"
+      HOST_USER=$(printf '%s' "$2" | base64 -d 2>/dev/null) || die 1 "--host-user-b64 解码失败"
+      shift 2 ;;
+    --host-os)
+      need "$@"
+      case "$2" in auto|macos|windows) HOST_OS="$2" ;; *) die 1 "--host-os 只能是 auto、macos 或 windows：$2" ;; esac
+      shift 2 ;;
     --map)
       need "$@"
-      case "$2" in /*=/*) ;; *) die 1 "--map 格式必须为 容器路径=宿主机路径：$2" ;; esac
-      MAPS+=("$2"); MAPS_SET=1; shift 2 ;;
+      case "$2" in
+        /*=/*|/*=[A-Za-z]:/*|/*=[A-Za-z]:\\*)
+          m_vm=${2%%=*}; m_host=${2#*=}; m_host=${m_host//\\//}
+          case "$m_host" in [A-Za-z]:/) ;; *) m_host="${m_host%/}" ;; esac
+          MAPS+=("${m_vm}=${m_host}"); MAPS_SET=1 ;;
+        *) die 1 "--map 格式必须为 容器路径=宿主机路径：$2" ;;
+      esac
+      shift 2 ;;
     --keychain)
       need "$@"
       case "$2" in on|off) KEYCHAIN="$2" ;; *) die 1 "--keychain 只能是 on 或 off：$2" ;; esac
       shift 2 ;;
     --vm-name) need "$@"; VM_NAME_ARG="$2"; shift 2 ;;
+    --init-key) INIT_KEY_ONLY=1; shift ;;
     --no-claude-md) WRITE_CLAUDE_MD=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die 1 "未知参数：$1" ;;
@@ -66,45 +86,52 @@ done
 
 # 沿用上次配置
 if [ -f "$CONF_DIR/env" ]; then
-  P_ALIAS=""; P_USER=""; P_IP=""; P_KEYCHAIN=""; P_VM_NAME=""; P_MAPS=()
+  P_ALIAS=""; P_USER=""; P_IP=""; P_OS=""; P_KEYCHAIN=""; P_VM_NAME=""; P_MAPS=()
   load_prev() {
-    local HOST_ALIAS="" HOST_IP="" HOST_USER="" KEYCHAIN="" VM_NAME="" SHARE_MAPS=()
+    local HOST_ALIAS="" HOST_IP="" HOST_USER="" HOST_OS="" KEYCHAIN="" VM_NAME="" SHARE_MAPS=()
     # shellcheck disable=SC1091
     . "$CONF_DIR/env" || return 1
-    P_ALIAS="$HOST_ALIAS"; P_USER="$HOST_USER"; P_IP="$HOST_IP"
+    P_ALIAS="$HOST_ALIAS"; P_USER="$HOST_USER"; P_IP="$HOST_IP"; P_OS="$HOST_OS"
     P_KEYCHAIN="$KEYCHAIN"; P_VM_NAME="$VM_NAME"
     P_MAPS=( "${SHARE_MAPS[@]}" )
   }
   load_prev
   [ -n "$HOST_USER" ] || HOST_USER="$P_USER"
+  [ "$HOST_OS" = "auto" ] && [ -n "$P_OS" ] && HOST_OS="$P_OS"
   [ -n "$KEYCHAIN" ] || KEYCHAIN="$P_KEYCHAIN"
   [ -n "$VM_NAME_ARG" ] || VM_NAME_ARG="$P_VM_NAME"
 fi
 
-# 若未手动传 --map，直接按当前环境变量重建映射（避免残留已移除的旧目录）
+# 若未手动传 --map，直接按当前挂载重建映射（避免残留已移除的旧目录）
 if [ "$MAPS_SET" -eq 0 ]; then
   MAPS=()
 fi
 add_map_if_missing() {
-  local vm_p="$1" host_p="${2%/}" m
+  local vm_p="$1" host_p="${2//\\//}" m
+  case "$host_p" in [A-Za-z]:/) ;; *) host_p="${host_p%/}" ;; esac
   [ -n "$host_p" ] && [ -d "$vm_p" ] || return 0
   for m in "${MAPS[@]}"; do
-    [ "${m%%=/*}" = "$vm_p" ] && return 0
+    [ "${m%%=*}" = "$vm_p" ] && return 0
   done
   MAPS+=( "${vm_p}=${host_p}" )
 }
 # 宿主机路径从挂载信息推算（不再通过环境变量传入，避免宿主机路径出现在每个程序的环境里）。
-# mountinfo 第 4 列是挂载源内部的路径；Docker Desktop for Mac 的挂载源形如 /run/host_mark/Users，
-# 对应宿主机的 /Users。旧版本的 HOST_*_DIR 环境变量如果还在，优先使用。
+# mountinfo 第 4 列是挂载源内部的路径：
+# - Docker Desktop for Mac 的挂载源形如 /run/host_mark/Users，对应宿主机的 /Users；
+# - Docker Desktop for Windows (WSL 2 drvfs) 的挂载源形如 E:\134，对应宿主机 E: 盘；
+# - Docker 命名卷（/docker/*、/data/docker/*）是空占位卷，不是宿主机目录。
 host_path_of() {
-  local vm_p="$1" line root src
+  local vm_p="$1" line root src drv
   line="$(awk -v mp="$vm_p" '$5 == mp { print; exit }' /proc/self/mountinfo)"
   [ -n "$line" ] || return 0
   root="$(printf '%s\n' "$line" | awk '{ print $4 }')"
   src="$(printf '%s\n' "$line" | awk '{ for (i = 1; i <= NF; i++) if ($i == "-") { print $(i + 2); exit } }')"
   case "$src" in
     /run/host_mark/*) printf '/%s%s' "${src#/run/host_mark/}" "$root" ;;
-    *) case "$root" in /docker/*) ;; *) printf '%s' "$root" ;; esac ;;   # Docker 命名卷（空占位）不是宿主机目录
+    [A-Za-z]:\\134|[A-Za-z]:/)
+      drv="${src%%:*}"
+      if [ "$root" = "/" ]; then printf '%s:/' "$drv"; else printf '%s:%s' "$drv" "$root"; fi ;;
+    *) case "$root" in /docker/*|/data/docker/*) ;; *) printf '%s' "$root" ;; esac ;;
   esac
 }
 add_map_if_missing "/skills" "${HOST_SKILLS_DIR:-$(host_path_of /skills)}"
@@ -142,11 +169,16 @@ replace_block() {
   rm -f "$tmp"
 }
 
-step "检查宿主机 SSH 连通性"
-if ! timeout 4 bash -c "cat < /dev/null > /dev/tcp/${HOST_IP}/22" 2>/dev/null; then
-  die 3 "连不上 ${HOST_IP}:22。请在宿主机开启「系统设置 → 通用 → 共享 → 远程登录」（并勾选允许完全磁盘访问）后重试。"
+if [ "$INIT_KEY_ONLY" -eq 0 ]; then
+  step "检查宿主机 SSH 连通性"
+  if ! timeout 4 bash -c "cat < /dev/null > /dev/tcp/${HOST_IP}/22" 2>/dev/null; then
+    if [ "$HOST_OS" = "windows" ]; then
+      die 3 "连不上 ${HOST_IP}:22。请在 Windows 宿主机双击 windows\\hostrun-setup.bat 安装并启动 OpenSSH Server，并放行本机与 Docker 网段的 22 端口。"
+    fi
+    die 3 "连不上 ${HOST_IP}:22。请在宿主机开启「系统设置 → 通用 → 共享 → 远程登录」（并勾选允许完全磁盘访问）后重试。"
+  fi
+  ok "宿主机 SSH 可达：${HOST_IP}:22"
 fi
-ok "宿主机 SSH 可达：${HOST_IP}:22"
 
 step "SSH 密钥与别名"
 mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
@@ -181,36 +213,79 @@ $SSH_END
 EOF
 replace_block "$HOME/.ssh/config" "$SSH_BEGIN" "$SSH_END" "$B"
 rm -f "$B"
-ok "已写入 ~/.ssh/config：$ALIAS → ${HOST_USER}@${HOST_IP}"
+ok "已写入 ~/.ssh/config：$ALIAS → ${HOST_IP}"
+
+if [ "$INIT_KEY_ONLY" -eq 1 ]; then
+  printf 'PUBKEY=%s\n' "$(cat "$KEY.pub")"
+  exit 0
+fi
 
 step "测试免密 SSH 登录"
-SSH_ERR=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$ALIAS" true 2>&1 >/dev/null)
+SSH_ERR=$(ssh -n -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=5 "$ALIAS" "exit 0" 2>&1 >/dev/null)
 if [ $? -ne 0 ]; then
   PUB=$(cat "$KEY.pub")
-  printf '\n   宿主机尚未信任此容器公钥。请在【宿主机】终端执行下面这一行后，重新运行 box-hostrun-setup：\n\n'
-  printf "     mkdir -p ~/.ssh && chmod 700 ~/.ssh && { echo; echo '%s'; } >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys\n\n" "$PUB"
+  if [ "$HOST_OS" = "windows" ]; then
+    printf '\n   Windows 宿主机尚未信任此容器公钥。请双击 windows\\hostrun-setup.bat 自动写入，或手动追加到宿主机 authorized_keys（管理员账号需写入 C:\\ProgramData\\ssh\\administrators_authorized_keys）：\n\n'
+    printf '     %s\n\n' "$PUB"
+  else
+    printf '\n   宿主机尚未信任此容器公钥。请在【宿主机】终端执行下面这一行后，重新运行 box-hostrun-setup：\n\n'
+    printf "     mkdir -p ~/.ssh && chmod 700 ~/.ssh && { echo; echo '%s'; } >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys\n\n" "$PUB"
+  fi
   exit 2
 fi
 ok "ssh $ALIAS 免密登录成功"
 
-step "配置宿主机环境（tmux / PATH / 环境变量快照）"
-HOST_B64=$(base64 < "$REPO/scripts/setup-host.sh" | tr -d '\n')
-HOST_OUT=$(ssh "$ALIAS" "bash -c \"\$(printf %s $HOST_B64 | base64 --decode)\" setup-host${KEYCHAIN:+ --keychain $KEYCHAIN}" < /dev/null) || {
-  printf '%s\n' "$HOST_OUT" | sed 's/^/   /'
-  die 1 "宿主机端配置失败"
-}
-printf '%s\n' "$HOST_OUT" | grep '^\[setup-host\]' | sed 's/^\[setup-host\] /   · /'
-HOST_HOME=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_HOME=//p')
-HOST_SPEC=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_SPEC=//p')
-HOST_KEYCHAIN=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_KEYCHAIN=//p')
-[ -n "$HOST_HOME" ] || die 1 "未能获取宿主机主目录"
-ok "宿主机：${HOST_SPEC}；主目录 ${HOST_HOME}"
+if [ "$HOST_OS" = "auto" ]; then
+  if ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$ALIAS" 'uname -s' 2>/dev/null | grep -qiE '^(Darwin|Linux)$'; then
+    HOST_OS="macos"
+  else
+    HOST_OS="windows"
+  fi
+fi
+
+if [ "$HOST_OS" = "windows" ]; then
+  step "读取 Windows 宿主机环境"
+  # 仅取系统大版本、核数与内存，不读取 Win32_OperatingSystem.Caption（中文版含 Home China 等地区字样）
+  PS_PROBE='
+$ProgressPreference = "SilentlyContinue"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$os = if ([Environment]::OSVersion.Version.Build -ge 22000) { "Windows 11" } else { "Windows 10" }
+$cores = [Environment]::ProcessorCount
+$ramGb = [math]::Round(((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory / 1GB))
+Write-Output ("HOST_HOME=" + $env:USERPROFILE)
+Write-Output ("HOST_SPEC=" + $os + " / " + $cores + " cores / " + $ramGb + " GB")
+'
+  PS_ENC=$(printf '%s' "$PS_PROBE" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+  HOST_OUT=$(ssh -n -o ControlMaster=no -o BatchMode=yes "$ALIAS" "powershell.exe -NoProfile -NonInteractive -InputFormat None -EncodedCommand $PS_ENC") || {
+    printf '%s\n' "$HOST_OUT" | sed 's/^/   /'
+    die 1 "读取 Windows 宿主机环境失败"
+  }
+  HOST_HOME=$(printf '%s\n' "$HOST_OUT" | tr -d '\r' | sed -n 's/^HOST_HOME=//p' | tail -n 1)
+  HOST_SPEC=$(printf '%s\n' "$HOST_OUT" | tr -d '\r' | sed -n 's/^HOST_SPEC=//p' | tail -n 1)
+  HOST_KEYCHAIN=0
+  [ -n "$HOST_HOME" ] || die 1 "未能获取 Windows 宿主机主目录"
+  ok "宿主机：${HOST_SPEC}"
+else
+  step "配置宿主机环境（tmux / PATH / 环境变量快照）"
+  HOST_B64=$(base64 < "$REPO/scripts/setup-host.sh" | tr -d '\n')
+  HOST_OUT=$(ssh "$ALIAS" "bash -c \"\$(printf %s $HOST_B64 | base64 --decode)\" setup-host${KEYCHAIN:+ --keychain $KEYCHAIN}" < /dev/null) || {
+    printf '%s\n' "$HOST_OUT" | sed 's/^/   /'
+    die 1 "宿主机端配置失败"
+  }
+  printf '%s\n' "$HOST_OUT" | grep '^\[setup-host\]' | sed 's/^\[setup-host\] /   · /'
+  HOST_HOME=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_HOME=//p')
+  HOST_SPEC=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_SPEC=//p')
+  HOST_KEYCHAIN=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_KEYCHAIN=//p')
+  [ -n "$HOST_HOME" ] || die 1 "未能获取宿主机主目录"
+  ok "宿主机：${HOST_SPEC}；主目录 ${HOST_HOME}"
+fi
 
 step "写入 hostrun 配置与链接"
 mkdir -p "$CONF_DIR" "$HOME/.local/bin"
 ln -sf /usr/local/bin/hostrun "$HOME/.local/bin/hostrun"
 {
   printf 'HOST_ALIAS=%q\n' "$ALIAS"
+  printf 'HOST_OS=%q\n' "$HOST_OS"
   printf 'HOST_IP=%q\n' "$HOST_IP"
   printf 'HOST_USER=%q\n' "$HOST_USER"
   printf 'HOST_HOME=%q\n' "$HOST_HOME"
@@ -229,11 +304,24 @@ if [ "$WRITE_CLAUDE_MD" -eq 1 ]; then
   step "写入 ~/.claude/CLAUDE.md 与 claude-vm-hostrun skill"
   PATH_MAP=""
   for m in "${MAPS[@]}"; do
-    PATH_MAP="${PATH_MAP:+$PATH_MAP
-}- \`${m%%=/*}/<X>\`（容器） ⇔ \`/${m#*=/}/<X>\`（宿主机）"
+    m_vm="${m%%=*}"
+    m_host="${m#*=}"
+    if [ "$HOST_OS" = "windows" ]; then
+      m_disp="${m_host//\//\\}"
+      case "$m_disp" in [A-Za-z]:) m_disp="${m_disp}\\" ;; esac
+      case "$m_disp" in *\\) m_disp="${m_disp}<X>" ;; *) m_disp="${m_disp}\\<X>" ;; esac
+      PATH_MAP="${PATH_MAP:+$PATH_MAP
+}- \`${m_vm}/<X>\`（容器） ⇔ \`${m_disp}\`（宿主机）"
+    else
+      PATH_MAP="${PATH_MAP:+$PATH_MAP
+}- \`${m_vm}/<X>\`（容器） ⇔ \`${m_host}/<X>\`（宿主机）"
+    fi
   done
+  if [ -z "$PATH_MAP" ]; then
+    PATH_MAP="- （当前未挂载宿主机共享目录，可按需在 compose.yaml / .env 配置后再运行 box-hostrun-setup）"
+  fi
   EXAMPLE_ROOT="${MAPS[0]:-/workspace/code}"
-  EXAMPLE_ROOT="${EXAMPLE_ROOT%%=/*}"
+  EXAMPLE_ROOT="${EXAMPLE_ROOT%%=*}"
   if [ "$HOST_KEYCHAIN" = 1 ]; then
     KEYCHAIN_NOTE="- **钥匙串可用：** 通过 \`hostrun\` 运行的任务能读宿主机的钥匙串。"
   else
@@ -248,27 +336,45 @@ if [ "$WRITE_CLAUDE_MD" -eq 1 ]; then
       perl -pe 's/\{\{(\w+)\}\}/exists $ENV{$1} ? $ENV{$1} : "{{$1}}"/ge' "$1"
   }
 
+  if [ "$HOST_OS" = "windows" ]; then
+    TMPL_CLAUDE="$REPO/templates/CLAUDE.windows.md.tmpl"
+    TMPL_SKILL="$REPO/templates/SKILL.windows.md.tmpl"
+  else
+    TMPL_CLAUDE="$REPO/templates/CLAUDE.md.tmpl"
+    TMPL_SKILL="$REPO/templates/SKILL.md.tmpl"
+  fi
+
   MD_BEGIN='<!-- >>> claude-vm-hostrun >>> -->'
   MD_END='<!-- <<< claude-vm-hostrun <<< -->'
   B=$(mktemp)
-  { echo "$MD_BEGIN"; render "$REPO/templates/CLAUDE.md.tmpl"; echo "$MD_END"; } > "$B"
+  { echo "$MD_BEGIN"; render "$TMPL_CLAUDE"; echo "$MD_END"; } > "$B"
   replace_block "$HOME/.claude/CLAUDE.md" "$MD_BEGIN" "$MD_END" "$B"
   rm -f "$B"
 
   SKILL_DIR="$HOME/.claude/skills/claude-vm-hostrun"
   mkdir -p "$SKILL_DIR"
-  render "$REPO/templates/SKILL.md.tmpl" > "$SKILL_DIR/SKILL.md"
+  render "$TMPL_SKILL" > "$SKILL_DIR/SKILL.md"
   ok "已更新 ~/.claude/CLAUDE.md 与 $SKILL_DIR/SKILL.md"
 fi
 
-step "同步宿主机清单与端到端自检"
-hostrun --sync 2>&1 | sed 's/^/   /' || true
-OUT=$(hostrun -H 'printf "%s | %s" "$(whoami)" "$(uname -m)"') || die 1 "hostrun 宿主机执行测试失败"
-ok "hostrun -H 实测通过：${OUT}"
-if [ "${#MAPS[@]}" -gt 0 ]; then
-  FIRST_VM="${MAPS[0]%%=/*}"
-  HP=$(cd "$FIRST_VM" && hostrun pwd) || die 1 "${FIRST_VM} 路径换算测试失败"
-  ok "共享目录换算实测通过：${FIRST_VM} → ${HP}"
+step "端到端自检"
+if [ "$HOST_OS" = "windows" ]; then
+  OUT=$(hostrun -H 'Write-Output ("PS " + $PSVersionTable.PSVersion)') || die 1 "hostrun 宿主机执行测试失败"
+  ok "hostrun -H 实测通过：${OUT}"
+  if [ "${#MAPS[@]}" -gt 0 ]; then
+    FIRST_VM="${MAPS[0]%%=*}"
+    HP=$(cd "$FIRST_VM" && hostrun '(Get-Location).Path') || die 1 "${FIRST_VM} 路径换算测试失败"
+    ok "共享目录换算实测通过：${FIRST_VM} → ${HP}"
+  fi
+else
+  hostrun --sync 2>&1 | sed 's/^/   /' || true
+  OUT=$(hostrun -H 'printf "%s | %s" "$(whoami)" "$(uname -m)"') || die 1 "hostrun 宿主机执行测试失败"
+  ok "hostrun -H 实测通过：${OUT}"
+  if [ "${#MAPS[@]}" -gt 0 ]; then
+    FIRST_VM="${MAPS[0]%%=*}"
+    HP=$(cd "$FIRST_VM" && hostrun pwd) || die 1 "${FIRST_VM} 路径换算测试失败"
+    ok "共享目录换算实测通过：${FIRST_VM} → ${HP}"
+  fi
 fi
 
 printf '\n全部打通！容器内 Claude Code / 终端现在可以直接使用 hostrun 调用宿主机满血性能。\n'

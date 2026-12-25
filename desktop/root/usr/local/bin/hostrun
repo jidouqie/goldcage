@@ -11,6 +11,7 @@ SHARE_MAPS=()
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 HOST_ALIAS=${HOST_ALIAS:-host}
+HOST_OS=${HOST_OS:-macos}
 SHARE_ROOT=${SHARE_ROOT-/Volumes/My Shared Files/Home}
 HOST_HOME=${HOST_HOME:-}
 VM_NAME=${VM_NAME:-$(hostname -s 2>/dev/null || echo vm)}
@@ -263,9 +264,57 @@ remote() {
 
 # 退出码 255 可能是连不上宿主机：确认一下，给出明确的提示
 check_unreachable() {
-  if ! ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$HOST_ALIAS" true >/dev/null 2>&1; then
+  if ! ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$HOST_ALIAS" "exit 0" >/dev/null 2>&1; then
     err "连不上宿主机（ssh $HOST_ALIAS 失败）。可能是宿主机睡眠了、关闭了远程登录，或者虚拟机网络变了。"
-    err "不要改在虚拟机里跑重活；网络变了的话重新运行 setup-vm.sh。"
+    if [ "$HOST_OS" = "windows" ]; then
+      err "不要改在容器里跑重活；请确认 Windows 宿主机 sshd 正在运行，必要时重跑 windows\\hostrun-setup.bat。"
+    else
+      err "不要改在虚拟机里跑重活；网络变了的话重新运行 setup-vm.sh。"
+    fi
+  fi
+}
+
+# ---------- Windows 宿主机辅助 ----------
+# 规范化 Windows 路径：统一反斜杠，盘符根目录保留尾斜杠（E:/ → E:\）
+win_path() {
+  local p=${1//\//\\}
+  case "$p" in [A-Za-z]:) p="$p\\" ;; esac
+  printf '%s\n' "$p"
+}
+# PowerShell 单引号转义（' 写成 ''）
+ps_q() { local s=$1 sq="'" rp="''"; printf "'%s'" "${s//$sq/$rp}"; }
+# Windows 宿主机命令执行：把 PowerShell 脚本编成 UTF-16LE Base64 经 -EncodedCommand 下发，
+# 避开跨 Linux → Windows（cmd.exe / PowerShell）的引号、空格与非 ASCII 路径转义问题
+win_run() {
+  local hdir=$1 cmd=$2 tty_flag=$3 stdin_flag=$4
+  local wdir ps_dir ps_script enc nflag=""
+  wdir=$(win_path "$hdir")
+  ps_dir=${wdir//\'/\'\'}
+  ps_script=$(cat <<EOF
+\$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+\$OutputEncoding = [System.Text.Encoding]::UTF8
+if (-not (Test-Path -LiteralPath '$ps_dir')) { exit 97 }
+Set-Location -LiteralPath '$ps_dir'
+\$global:LASTEXITCODE = 0
+$cmd
+if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+if (-not \$?) { exit 1 }
+EOF
+)
+  enc=$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+  if [ "$tty_flag" -eq 1 ]; then
+    ssh -t "$HOST_ALIAS" "powershell.exe -NoProfile -EncodedCommand $enc"
+  else
+    [ "$stdin_flag" = n ] && nflag="-n"
+    # shellcheck disable=SC2086
+    ssh $nflag "$HOST_ALIAS" "powershell.exe -NoProfile -NonInteractive -InputFormat None -EncodedCommand $enc"
+  fi
+}
+require_macos() {
+  if [ "$HOST_OS" = "windows" ]; then
+    err "Windows 宿主机暂不支持 $1（该功能仅适用于 macOS 宿主机）"
+    exit 2
   fi
 }
 
@@ -299,7 +348,7 @@ physical_path() {
 # ---------- 路径在某个共享根目录下：输出对应的宿主机路径 ----------
 # 共享根目录有两类：宿主机主目录（SHARE_ROOT ⇔ HOST_HOME），以及 SHARE_MAPS 里额外的「虚拟机路径=宿主机路径」
 map_prefix() {
-  local p=$1 i=0 m v h
+  local p=$1 i=0 m v h rel
   if [ -n "$SHARE_ROOT" ]; then
     case "$p" in
       "$SHARE_ROOT") printf '%s\n' "$HOST_HOME"; return 0 ;;
@@ -308,10 +357,16 @@ map_prefix() {
   fi
   while [ $i -lt ${#SHARE_MAPS[@]} ]; do
     m=${SHARE_MAPS[$i]}; i=$((i + 1))
-    v=${m%%=/*}; h=/${m#*=/}
+    v=${m%%=*}; h=${m#*=}
     case "$p" in
       "$v") printf '%s\n' "$h"; return 0 ;;
-      "$v"/*) printf '%s\n' "$h${p#"$v"}"; return 0 ;;
+      "$v"/*)
+        rel="${p#"$v"}"
+        case "$h" in
+          */) printf '%s%s\n' "${h%/}" "$rel" ;;
+          *) printf '%s%s\n' "$h" "$rel" ;;
+        esac
+        return 0 ;;
     esac
   done
   return 1
@@ -320,12 +375,15 @@ map_prefix() {
 # ---------- 路径本身已经是宿主机路径 ----------
 is_host_path() {
   local p=$1 i=0 m h
+  if [ "$HOST_OS" = "windows" ]; then
+    case "$p" in [A-Za-z]:|[A-Za-z]:/*|[A-Za-z]:\\*) return 0 ;; esac
+  fi
   # 宿主机和虚拟机用户名相同时，主目录下的路径无法区分，不接受
   if [ "$HOST_HOME" != "$HOME" ]; then
     case "$p" in "$HOST_HOME"|"$HOST_HOME"/*) return 0 ;; esac
   fi
   while [ $i -lt ${#SHARE_MAPS[@]} ]; do
-    m=${SHARE_MAPS[$i]}; i=$((i + 1)); h=/${m#*=/}
+    m=${SHARE_MAPS[$i]}; i=$((i + 1)); h=${m#*=}
     case "$p" in "$h"|"$h"/*) return 0 ;; esac
   done
   return 1
@@ -334,25 +392,38 @@ is_host_path() {
 # ---------- 虚拟机路径 → 宿主机路径 ----------
 to_host() {
   local p="$1" cur rest target phys hp
+  if [ "$HOST_OS" = "windows" ]; then
+    case "$p" in
+      [A-Za-z]:|[A-Za-z]:/*|[A-Za-z]:\\*) win_path "$p"; return 0 ;;
+    esac
+  fi
   case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
   p="${p%/}"; [ -z "$p" ] && p="/"
-  map_prefix "$p" && return 0
+  if hp=$(map_prefix "$p"); then
+    if [ "$HOST_OS" = "windows" ]; then win_path "$hp"; else printf '%s\n' "$hp"; fi
+    return 0
+  fi
   # 路径经过符号链接（比如 ~/code -> 共享目录里的 code）：换成物理路径再试一次
   if [ "${2:-}" != "nophys" ] && phys=$(physical_path "$p") && [ "$phys" != "$p" ]; then
     if hp=$(to_host "$phys" nophys); then printf '%s\n' "$hp"; return 0; fi
   fi
-  # 路径里某一级是 Finder 替身（比如 ~/Desktop/code/项目）
-  cur="$p"; rest=""
-  while [ "$cur" != "/" ] && [ -n "$cur" ]; do
-    if is_alias_file "$cur"; then
-      target=$(resolve_alias "$cur") || return 1
-      to_host "$target$rest"
-      return $?
-    fi
-    rest="/$(basename "$cur")$rest"
-    cur=$(dirname "$cur")
-  done
-  if is_host_path "$p"; then printf '%s\n' "$p"; return 0; fi
+  # 路径里某一级是 Finder 替身（比如 ~/Desktop/code/项目，仅 macOS）
+  if [ "$HOST_OS" != "windows" ]; then
+    cur="$p"; rest=""
+    while [ "$cur" != "/" ] && [ -n "$cur" ]; do
+      if is_alias_file "$cur"; then
+        target=$(resolve_alias "$cur") || return 1
+        to_host "$target$rest"
+        return $?
+      fi
+      rest="/$(basename "$cur")$rest"
+      cur=$(dirname "$cur")
+    done
+  fi
+  if is_host_path "$p"; then
+    if [ "$HOST_OS" = "windows" ]; then win_path "$p"; else printf '%s\n' "$p"; fi
+    return 0
+  fi
   return 1
 }
 
@@ -377,7 +448,7 @@ to_vm() {
   fi
   while [ $i -lt ${#SHARE_MAPS[@]} ]; do
     m=${SHARE_MAPS[$i]}; i=$((i + 1))
-    v=${m%%=/*}; h=/${m#*=/}
+    v=${m%%=*}; h=${m#*=}
     case "$p" in
       "$h") printf '%s\n' "$v"; return 0 ;;
       "$h"/*) printf '%s\n' "$v${p#"$h"}"; return 0 ;;
@@ -401,11 +472,17 @@ host_arg() {
   local a=$1 k v hp
   case "$a" in
     /*)
-      if hp=$(map_prefix "${a%/}"); then printf '%s' "$hp"; return 0; fi
+      if hp=$(map_prefix "${a%/}"); then
+        if [ "$HOST_OS" = "windows" ]; then win_path "$hp"; else printf '%s' "$hp"; fi
+        return 0
+      fi
       warn_local "$a" ;;
     -*=/*)
       k=${a%%=*}; v=${a#*=}
-      if hp=$(map_prefix "${v%/}"); then printf '%s=%s' "$k" "$hp"; return 0; fi
+      if hp=$(map_prefix "${v%/}"); then
+        if [ "$HOST_OS" = "windows" ]; then hp=$(win_path "$hp"); fi
+        printf '%s=%s' "$k" "$hp"; return 0
+      fi
       warn_local "$v" ;;
   esac
   printf '%s' "$a"
@@ -427,9 +504,15 @@ make_shim() {
   if [ -e "$target" ] && ! is_shim "$target"; then
     err "$target 已经存在，而且不是转发命令，没有覆盖它"; return 1
   fi
-  # shellcheck disable=SC2029
-  if ! ssh -n "$HOST_ALIAS" "command -v $(q "$n") >/dev/null 2>&1"; then
-    err "宿主机上找不到命令 ${n}（先在宿主机上装好；刚装的话重新运行 setup-vm.sh 刷新 PATH）"; return 1
+  if [ "$HOST_OS" = "windows" ]; then
+    if ! win_run "$HOST_HOME" "if (Get-Command $(ps_q "$n") -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" 0 n >/dev/null 2>&1; then
+      err "宿主机上找不到命令 ${n}（先在 Windows 宿主机装好并加入 PATH）"; return 1
+    fi
+  else
+    # shellcheck disable=SC2029
+    if ! ssh -n "$HOST_ALIAS" "command -v $(q "$n") >/dev/null 2>&1"; then
+      err "宿主机上找不到命令 ${n}（先在宿主机上装好；刚装的话重新运行 setup-vm.sh 刷新 PATH）"; return 1
+    fi
   fi
   printf '%s\n' '#!/bin/bash' "$SHIM_MARK" \
     "# $n 装在宿主机上，这里只负责转发。删除：hostrun --unshim $n" \
@@ -516,7 +599,7 @@ heal() {
   fi
   i=0
   while [ $i -lt ${#SHARE_MAPS[@]} ]; do
-    m=${SHARE_MAPS[$i]}; i=$((i + 1)); hostdirs="$hostdirs/${m#*=/}
+    m=${SHARE_MAPS[$i]}; i=$((i + 1)); hostdirs="$hostdirs${m#*=}
 "
   done
   for l in "$HOME"/.claude/skills/*; do
@@ -610,6 +693,7 @@ case "${1:-}" in
     exit $rc ;;
 
   --fixperms)
+    require_macos --fixperms
     # 虚拟机新建的文件在宿主机上归 root 所有；加上组写权限后，宿主机用户（staff 组）就能读写、新建、删除
     shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
     rc=0
@@ -623,22 +707,25 @@ case "${1:-}" in
     done
     exit $rc ;;
 
-  --ls)    remote n ls; exit $? ;;
-  --clean) remote n clean; exit $? ;;
+  --ls)    require_macos --ls; remote n ls; exit $? ;;
+  --clean) require_macos --clean; remote n clean; exit $? ;;
 
   --attach)
+    require_macos --attach
     shift; name_and_timeout "$@"
     remote n attach "$name" "$timeout"; rc=$?
     [ $rc -eq 255 ] && check_unreachable
     exit $rc ;;
 
   --wait)
+    require_macos --wait
     shift; name_and_timeout "$@"
     remote n wait "$name" "$timeout"; rc=$?
     [ $rc -eq 255 ] && check_unreachable
     exit $rc ;;
 
   --log)
+    require_macos --log
     shift; name="${1:-}"; valid_name "$name" || exit 1; shift
     follow=0; lines=100
     while [ $# -gt 0 ]; do
@@ -652,11 +739,13 @@ case "${1:-}" in
     exit $? ;;
 
   --kill)
+    require_macos --kill
     shift; name="${1:-}"; valid_name "$name" || exit 1
     remote n kill "$name"
     exit $? ;;
 
   --heal)
+    require_macos --heal
     # 检查共享目录里有没有因为缓存过期而看不到的东西，有就自动刷新。-q：一切正常时不输出（给定时任务用）
     q_flag=0; [ "${2:-}" = "-q" ] && q_flag=1
     heal "$q_flag"; rc=$?
@@ -669,6 +758,7 @@ case "${1:-}" in
     exit $rc ;;
 
   --refresh)
+    require_macos --refresh
     # 共享目录的驱动有时会缓存过期的目录列表：宿主机上明明有的文件或目录，虚拟机里却看不到。
     # 在宿主机上对它所在的目录做一次改动（建一个临时文件再删掉），虚拟机的缓存就会刷新
     shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
@@ -706,7 +796,9 @@ case "${1:-}" in
     for n in "$@"; do
       if make_shim "$n"; then
         echo "已创建转发命令：$n → 宿主机"
-        manifest_set shim "$n" || err "提醒：没能把 $n 记进宿主机上的清单"
+        if [ "$HOST_OS" != "windows" ]; then
+          manifest_set shim "$n" || err "提醒：没能把 $n 记进宿主机上的清单"
+        fi
       else
         rc=1
       fi
@@ -720,9 +812,13 @@ case "${1:-}" in
       valid_tool "$n" || { rc=1; continue; }
       target="$SHIM_DIR/$n"
       if [ -f "$target" ] && is_shim "$target"; then
-        rm -f -- "$target" && echo "已删除转发命令：${n}（也从清单里去掉了，其他虚拟机上已经建好的不受影响）"
-        manifest_del shim "$n"
-      elif manifest_cat 2>/dev/null | grep -qx "shim $n"; then
+        if [ "$HOST_OS" = "windows" ]; then
+          rm -f -- "$target" && echo "已删除转发命令：${n}"
+        else
+          rm -f -- "$target" && echo "已删除转发命令：${n}（也从清单里去掉了，其他虚拟机上已经建好的不受影响）"
+          manifest_del shim "$n"
+        fi
+      elif [ "$HOST_OS" != "windows" ] && manifest_cat 2>/dev/null | grep -qx "shim $n"; then
         manifest_del shim "$n" && echo "已从清单里去掉：${n}（这台虚拟机上本来就没有这个转发命令）"
       else
         err "没有名为 $n 的转发命令"; rc=1
@@ -740,6 +836,7 @@ case "${1:-}" in
     exit 0 ;;
 
   --link-skill)
+    require_macos --link-skill
     # skill 的文件放在宿主机的 skill 库（~/.agents/skills）里；这里建一个符号链接，让虚拟机里的 Claude 能加载它
     shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
     rc=0
@@ -755,6 +852,7 @@ case "${1:-}" in
     exit $rc ;;
 
   --unlink-skill)
+    require_macos --unlink-skill
     shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
     rc=0
     for n in "$@"; do
@@ -772,10 +870,12 @@ case "${1:-}" in
     exit $rc ;;
 
   --manifest)
+    require_macos --manifest
     manifest_cat
     exit $? ;;
 
   --sync)
+    require_macos --sync
     # 照宿主机上的清单，把这台虚拟机接上：链接 skill、建转发命令。可以重复运行
     M=$(manifest_cat) || { err "读不到宿主机上的清单"; check_unreachable; exit 1; }
     s_new=0; s_old=0; s_bad=0; h_new=0; h_old=0; h_bad=0
@@ -816,8 +916,13 @@ if [ $exec_mode -eq 1 ]; then
   # 当前目录不在共享目录里时退回到宿主机的主目录（命令行工具大多和目录无关）。
   [ $# -gt 0 ] || { usage >&2; exit 1; }
   hdir=$(to_host "$PWD") || hdir=$HOST_HOME
-  cmd=""
-  for a in "$@"; do cmd="$cmd$(q "$(host_arg "$a")") "; done
+  if [ "$HOST_OS" = "windows" ]; then
+    cmd="&"
+    for a in "$@"; do cmd="$cmd $(ps_q "$(host_arg "$a")")"; done
+  else
+    cmd=""
+    for a in "$@"; do cmd="$cmd$(q "$(host_arg "$a")") "; done
+  fi
 else
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -841,10 +946,24 @@ else
 
   if [ $# -eq 1 ]; then
     cmd="$1"
+  elif [ "$HOST_OS" = "windows" ]; then
+    cmd="&"
+    for a in "$@"; do cmd="$cmd $(ps_q "$a")"; done
   else
     cmd=""
     for a in "$@"; do cmd="$cmd$(q "$a") "; done
   fi
+fi
+
+# Windows 宿主机：统一经 PowerShell -EncodedCommand 执行（无 tmux 后台模式）
+if [ "$HOST_OS" = "windows" ]; then
+  if [ -n "$detach" ]; then
+    err "Windows 宿主机暂不支持 -d 后台任务，请直接前台运行或在 PowerShell 里用 Start-Job"
+    exit 2
+  fi
+  win_run "$hdir" "$cmd" "$tty" "n"; rc=$?
+  [ $rc -eq 255 ] && check_unreachable
+  exit $rc
 fi
 
 # -t：交互式命令，分配终端直接执行，不经过 tmux
