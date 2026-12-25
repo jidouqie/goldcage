@@ -253,6 +253,20 @@ function Ensure-Identity {
     docker volume create $vol *> $null
 }
 
+# proxy/resolv.conf 只读挂进容器的 /etc/resolv.conf：带 CRLF 或 UTF-8 BOM 时，
+# Linux glibc 会整行忽略带 \r 的 nameserver，导致容器内域名解析直接失败
+function Ensure-ResolvConf {
+    $f = Join-Path $Root 'proxy\resolv.conf'
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    $bytes = [IO.File]::ReadAllBytes($f)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $hasCr = ($bytes -contains 13)
+    if (-not $hasBom -and -not $hasCr) { return }
+    $txt = [IO.File]::ReadAllText($f, [Text.Encoding]::UTF8) -replace "`r`n", "`n" -replace "`r", "`n"
+    [IO.File]::WriteAllText($f, $txt, (New-Object Text.UTF8Encoding($false)))
+    Write-Host "已修复 proxy/resolv.conf 换行符（CRLF → LF）" -ForegroundColor DarkGray
+}
+
 # ---------- 启动 ----------
 function Start-Box {
     Setup-Dirs $false
@@ -262,6 +276,7 @@ function Start-Box {
 
     Ensure-Docker
     Ensure-Identity
+    Ensure-ResolvConf
     # 平时直接用本机已有的镜像启动，不检查更新（更新镜像请双击 windows\rebuild.bat）；只有第一次没有镜像时才构建
     $img = Get-EnvValue 'DESKTOP_IMAGE'; if (-not $img) { $img = 'goldcage-desktop:latest' }
     docker image inspect $img *> $null

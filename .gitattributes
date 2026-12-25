@@ -1,0 +1,2 @@
+# 直接挂载进 Linux 容器的文件在 Windows 上也必须保持 LF，否则 glibc / sh 会解析失败
+proxy/resolv.conf text eol=lf
