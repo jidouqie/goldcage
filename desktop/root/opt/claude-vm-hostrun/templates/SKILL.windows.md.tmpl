@@ -1,0 +1,46 @@
+---
+name: claude-vm-hostrun
+description: 在 Windows 物理宿主机上运行 PowerShell 命令的详细用法和排错（hostrun、ssh {{HOST_ALIAS}}）。要把构建、测试、GPU 推理、转码等重活交给宿主机，或遇到路径换算、宿主机连不上、PowerShell 退出码异常时使用。
+---
+
+# claude-vm-hostrun：在 Windows 宿主机上干活
+
+当前运行在隔离的 Linux 容器里，重活通过 SSH 下发到 Windows 物理宿主机执行。
+
+- 宿主机：{{HOST_IP}}，配置 {{HOST_SPEC}}
+- SSH 别名：`{{HOST_ALIAS}}`（免密）
+
+## 路径对应关系
+
+{{PATH_MAP}}
+
+- `hostrun` 会把当前共享目录自动换算为对应的 Windows 路径，再切换目录后执行。`hostrun --path <容器路径>` 只做换算。
+- 容器自己的目录（`/config`、`/tmp`）宿主机看不到；需要交给宿主机处理的文件必须放在共享目录里。
+- Windows 文件系统不区分大小写；Windows PowerShell 5.1 不支持 `&&` / `||` 连接符，多条命令请用 `;` 并检查 `$LASTEXITCODE` 或 `$?`。
+
+## hostrun 常用写法
+
+```
+hostrun [-C 目录] 'PowerShell 命令'   在换算后的宿主机目录执行，stdout/stderr 与退出码原样返回
+hostrun [-C 目录] 命令 参数…          多参数按 PowerShell 单引号规则自动转义后通过 & 调用
+hostrun -H 'PowerShell 命令'          在宿主机主目录里执行（和目录无关的命令用）
+hostrun -t 'PowerShell 命令'          分配终端直接执行（交互式命令用）
+hostrun --path 路径…                  把容器共享路径换算成 Windows 路径
+hostrun --shim 命令名…                给宿主机上的命令建转发命令（放在 ~/.local/bin）
+hostrun --unshim 命令名…              删除转发命令
+hostrun --shims                       列出已有的转发命令
+```
+
+- 只有一个参数时，它被当作一整串 PowerShell 脚本（`hostrun 'python --version; nvidia-smi'`）。
+- 多个参数时，逐个按 PowerShell 单引号转义后以 `&` 调用（`hostrun python "带 空格.py"`）。
+- 命令自动以 UTF-16LE Base64 通过 `powershell.exe -EncodedCommand` 下发，输出强制 UTF-8，无须手工处理跨系统引号与中文转义。
+
+## 排错
+
+| 现象 | 原因和处理 |
+|---|---|
+| `hostrun: 工作目录不在共享目录里` | 和目录无关的命令加 `-H`；要在项目里执行就先 `cd` 到共享目录，或用 `-C` 指定共享路径 / Windows 路径 |
+| `hostrun: 连不上宿主机` | 宿主机睡眠、Windows `sshd` 服务停止，或防火墙拦截 22 端口。在宿主机检查 `sshd` 状态，或重新运行 `windows\hostrun-setup.bat` |
+| `No route to host`、`Operation not permitted` | Claude Code 沙箱拦截了对宿主机或共享目录的访问，关闭沙箱重新运行 |
+| 退出码 97 | 宿主机上不存在换算出来的目录 |
+| 提示 `Windows 宿主机暂不支持 ...` | `-d` / `--ls` / `--attach` / `--heal` / `--link-skill` 依赖 macOS 的 `tmux` 与共享目录清单；Windows 端直接前台运行或使用 PowerShell `Start-Job` |

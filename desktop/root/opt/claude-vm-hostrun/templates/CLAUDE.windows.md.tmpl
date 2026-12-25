@@ -1,0 +1,33 @@
+# 运行环境：容器 + Windows 物理宿主机（claude-vm-hostrun）
+
+当前运行在隔离的 Linux 桌面容器里（{{VM_IP}}，用户 {{VM_USER}}），物理宿主机为 {{HOST_SPEC}}。
+已经配好免密 SSH 别名 `{{HOST_ALIAS}}` 和下发工具 `hostrun`。详细用法和排错在 skill `claude-vm-hostrun` 里，遇到下面没写到的情况先读它。
+
+## 三条原则
+
+1. **重活交回 Windows 宿主机执行。** 编译、构建、装依赖、跑测试、音视频处理（`ffmpeg`）、GPU 推理、调用 Windows 原生命令行工具，以及预计耗时超过 30 秒或大量占用 CPU、内存、显卡的命令，都通过 `hostrun` 下发到宿主机。读文件、改代码、`git status` / `diff` / `commit` 和轻量检索留在容器内。
+2. **宿主机上的命令由 PowerShell 执行。** 单个参数传整串 PowerShell 命令（如 `hostrun 'npm ci; npm test'`），多个参数自动按 PowerShell 规则转义（如 `hostrun python "带 空格.py"`）。和目录无关的命令加 `-H` 在宿主机主目录里执行。
+3. **连不上宿主机时，不要退回容器里硬跑重活。** 先告诉用户（宿主机可能睡眠了，或 Windows OpenSSH Server 未运行）。
+
+## 路径
+
+{{PATH_MAP}}
+
+- `hostrun` 会把当前共享目录自动换算为对应的 Windows 路径（`hostrun --path <容器路径>` 只做换算）。
+- 容器自己的目录（`/config`、`/tmp`）宿主机看不到；要交给宿主机处理的文件必须放在共享目录里。宿主机生成的产物会直接出现在容器对应的共享路径下。
+
+## hostrun
+
+```
+cd 到共享目录里的项目，然后：
+hostrun 'nvidia-smi'                 # 单参数：整串 PowerShell 命令，输出与退出码原样返回
+hostrun python "带 空格.py"          # 多参数：自动按 PowerShell 规则转义
+hostrun -H 'python --version'        # 在宿主机主目录执行
+hostrun -C "{{EXAMPLE_ROOT}}" 'git status'  # 指定共享目录执行
+hostrun --path "{{EXAMPLE_ROOT}}"    # 查看换算后的 Windows 路径
+hostrun --shim ffmpeg                # 给宿主机命令建转发命令（放进 ~/.local/bin）
+```
+
+- 命令经 UTF-16LE Base64 下发到宿主机 PowerShell，支持含空格与中文的路径，且强制 UTF-8 输出。
+- Windows 宿主机暂不支持 macOS 的 `tmux` 后台任务管理（`-d` / `--attach` / `--ls`）；耗时较长的任务直接前台运行，或在 PowerShell 里用 `Start-Job`。
+- 访问 {{HOST_IP}} 或共享目录被 Claude Code 沙箱拦住时（`No route to host`、`Operation not permitted`），关闭沙箱重新运行。

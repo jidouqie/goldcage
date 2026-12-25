@@ -228,9 +228,11 @@ Windows 脚本暂时只管理默认实例，多开请用上面的命令行方式
 
 ## 可选进阶：对接宿主机满血性能（`hostrun`）
 
-容器镜像已内置 `hostrun` 与一键对接工具 `box-hostrun-setup`（默认未激活，不影响纯隔离模式）。当需要让容器内的 Claude Code 把编译、视频硬件转码（`ffmpeg`）、本地工具等重活交给物理宿主机执行时，可按以下两步开启：
+容器镜像已内置 `hostrun` 与一键对接工具 `box-hostrun-setup`（默认未激活，不影响纯隔离模式）。当需要让容器内的 Claude Code 把编译、视频硬件转码（`ffmpeg`）、GPU 推理、本地工具等重活交给物理宿主机执行时，按系统选择对应步骤：
 
-1. 在宿主机开启 SSH（macOS：**系统设置 → 通用 → 共享 → 远程登录**）。
+### macOS 宿主机
+
+1. 在宿主机开启 SSH（**系统设置 → 通用 → 共享 → 远程登录**）。
 2. 在容器终端运行：
    ```bash
    box-hostrun-setup --host-user <你的宿主机用户名>
@@ -239,6 +241,16 @@ Windows 脚本暂时只管理默认实例，多开请用上面的命令行方式
    - **自定义目录映射**：如需挂载其他自定义目录，可在 `compose.yaml` 中添加挂载并在运行 `box-hostrun-setup` 时追加 `--map 容器路径=宿主机路径`（可多次指定）。
    - 如需读取宿主机钥匙串（如 `gh` / `lark-cli`），加 `--keychain on`。
    - 如只需限制宿主机可执行命令，可在宿主机 `authorized_keys` 对应公钥前加上 `restrict,command="<你的白名单脚本>"`。
+
+### Windows 10/11 宿主机
+
+直接双击项目里的 **`windows\hostrun-setup.bat`**（自动请求管理员权限），脚本会依次完成：
+1. 安装并启动 Windows 官方 **OpenSSH Server (`sshd`)**；
+2. 收紧防火墙 22 端口，**仅允许本机与 Docker/WSL 私有网段连入**，屏蔽公网与外部局域网；
+3. 自动把容器公钥写入宿主机 `C:\ProgramData\ssh\administrators_authorized_keys`（配置严格 ACL）与 `~/.ssh/authorized_keys`；
+4. 自动在容器内运行 `box-hostrun-setup --host-os windows`，识别 WSL 2 挂载的盘符路径、写入 Windows 版 `CLAUDE.md` 与 `claude-vm-hostrun` skill（不向 `CLAUDE.md` 写入宿主机用户名），并跑完端到端自检。
+
+打通后，容器内 `hostrun` 会把当前共享目录自动换算成对应 Windows 路径，经 UTF-16LE Base64 下发到宿主机 PowerShell 执行（支持含空格和中文的路径，以及 `--path` / `--shim`）。如需自定义额外目录映射，可在 PowerShell 中传 `-Map '/workspace/extra=D:/projects'`。
 
 ---
 

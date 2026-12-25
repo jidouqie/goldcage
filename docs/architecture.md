@@ -142,14 +142,17 @@
 
 默认不开启。开启方法见 README 的"可选进阶"一节。
 
-- **建立**：`box-hostrun-setup --host-user <宿主机用户名>` 在容器里生成 SSH 密钥（存在 `/config/.ssh`），用户把公钥加进宿主机的 `~/.ssh/authorized_keys`。再运行一次，`setup-host.sh` 会在宿主机上做这些事：
+- **建立（macOS）**：`box-hostrun-setup --host-user <宿主机用户名>` 在容器里生成 SSH 密钥（存在 `/config/.ssh`），用户把公钥加进宿主机的 `~/.ssh/authorized_keys`。再运行一次，`setup-host.sh` 会在宿主机上做这些事：
   - 安装 tmux；
   - 在 `~/.zshenv` 里保存交互 shell 的环境快照，让非交互的 SSH 命令拿到和终端一样的 PATH 等变量；
   - 建好任务日志目录；
   - 可选：安装一个登录后启动的 LaunchAgent，让任务能读钥匙串。
-- **执行**：`hostrun <命令>` 把容器里的当前目录换算成宿主机路径（按 `/workspace/*`、`/skills` 的对应关系），经 SSH 在宿主机上一个独立的 tmux 服务（`tmux -L vmjobs`）里运行。前台模式跟着输出看；本地中断后，任务在宿主机上继续，可以用 `--ls`、`--attach`、`--kill` 管理。`-d` 在后台运行。
-- **给 Claude 的说明**：同时写入全局 `~/.claude/CLAUDE.md` 和 `claude-vm-hostrun` skill，告诉 Claude 什么时候、怎么用 hostrun。
-- **skill 共享**：宿主机的 skill 库挂在 `/skills`，`hostrun --sync` 把它们链接进 `~/.claude/skills/`。
+- **建立（Windows 10/11）**：双击 `windows\hostrun-setup.bat` 自动安装并启动 Windows 官方 OpenSSH Server，将防火墙 22 端口收紧到仅允许本机与 Docker/WSL 私有网段，自动把容器公钥写入 `C:\ProgramData\ssh\administrators_authorized_keys`（配置严格 ACL）与 `~/.ssh/authorized_keys`，再调用容器内的 `box-hostrun-setup --host-os windows` 自动从 `/proc/self/mountinfo` 识别 drvfs 盘符挂载路径并完成自检。
+- **执行**：
+  - **macOS**：`hostrun <命令>` 把容器里的当前目录换算成宿主机路径（按 `/workspace/*`、`/skills` 的对应关系），经 SSH 在宿主机上一个独立的 tmux 服务（`tmux -L vmjobs`）里运行。前台模式跟着输出看；本地中断后，任务在宿主机上继续，可以用 `--ls`、`--attach`、`--kill` 管理。`-d` 在后台运行。
+  - **Windows**：`hostrun <命令>` 把当前共享目录换算成 Windows 路径，将 PowerShell 脚本编为 UTF-16LE Base64 经 `powershell.exe -EncodedCommand` 下发执行（强制 UTF-8 输出，支持含空格与中文的路径，透传 `$LASTEXITCODE` 与 `$?` 退出码，支持 `-H` / `-C` / `-t` / `--path` / `--shim`）。暂不支持依赖 macOS `tmux` 的后台任务管理（`-d` / `--attach` / `--ls`）。
+- **给 Claude 的说明**：同时写入全局 `~/.claude/CLAUDE.md` 和 `claude-vm-hostrun` skill，告诉 Claude 什么时候、怎么用 hostrun。Windows 模板不会向 `CLAUDE.md` 写入宿主机用户名。
+- **skill 共享（macOS）**：宿主机的 skill 库挂在 `/skills`，`hostrun --sync` 把它们链接进 `~/.claude/skills/`。
 
 ## 10. 安全模型与已知限制
 
@@ -190,6 +193,7 @@ GoldCage 防的是：Claude 和它打开的网页通过常见途径读到宿主�
 | `update` | 在容器里运行 `box-update`，升级 Claude 桌面版、Claude Code 和 Chrome |
 | `check` | 在容器里运行 `box-check` |
 | `config` | 重新设置数据目录并重启 |
+| `hostrun-setup`（Windows） | 安装并启动 Windows OpenSSH Server、收紧 22 端口防火墙到本机与 Docker/WSL 网段、自动授权容器公钥并完成 `box-hostrun-setup` 自检 |
 | `rebuild` | 更新镜像。Mac：给当前镜像打回滚标签 → 构建 → 停止桌面 → 把数据卷备份到 `~/goldcage-backups/` → 重建 → 自检，失败自动回滚，`--check` 只检查。Windows：拉取最新的底座镜像并重新构建 → 用新镜像重启 |
 
 Mac 脚本都可以在终端里带实例名运行，例如 `mac/start.command work`；`rebuild` 还接受 `--check`。
