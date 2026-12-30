@@ -140,7 +140,7 @@ use strict;
 use warnings;
 my ($yaml, $mac, $ps) = (scalar <>, scalar <>, scalar <>);
 my %used = map { $_ => 1 } $yaml =~ /\$\{([A-Za-z_]\w*)/g;
-my ($win) = $ps =~ /^foreach\s*\(\$k in \('([^']+)' -split ' '\)\)\s*\{\s*Remove-Item -LiteralPath "Env:\$k"/m;
+my ($win) = $ps =~ /^foreach\s*\(\$k in \('([^']+)' -split ' '\)\)\s*\{\s*(?:if \(-not \$WindowPort\) \{\s*)?Remove-Item -LiteralPath "Env:\$k"/m;
 die "missing Compose or Windows variables\n" unless %used && $win;
 for my $list ($mac, $win) {
     my %got = map { $_ => 1 } split ' ', $list;
