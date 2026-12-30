@@ -1566,22 +1566,34 @@ legacy_down() {
   fi
 }
 
-# 用独立窗口打开桌面（NO_BROWSER=1 时不打开）：优先 Chrome / Edge / Chromium，以支持无缝双向剪贴板
-# 把已打开的 Chrome 窗口调到最前，找到返回 0。用法：focus_chrome_window <网址> [reload]
-# 同时有多个 Chrome 在运行时（例如自动化程序开的），tell application 按名字可能问错实例，所以按进程号找；
-# 只认单标签窗口，每个进程最多等 3 秒
+# 查找窗口和新开窗口用同一个浏览器。
+chrome_browser() {
+  local browser
+  for browser in "Google Chrome" "Microsoft Edge" Chromium; do
+    if [ -d "/Applications/$browser.app" ]; then echo "$browser"; return 0; fi
+  done
+  return 1
+}
+
+# 按进程号查找单标签窗口，每个进程最多等 3 秒。用法：focus_chrome_window <网址> [reload] [浏览器]
 focus_chrome_window() {
-  local pid
-  for pid in $(pgrep -x "Google Chrome" 2>/dev/null); do
+  local pid browser="${3:-$(chrome_browser)}"
+  [ -n "$browser" ] || return 1
+  for pid in $(pgrep -x "$browser" 2>/dev/null); do
     if /usr/bin/perl -e 'alarm 3; exec @ARGV' osascript -l JavaScript -e '
+      ObjC.import("AppKit");
       function run(a) {
         const app = Application(Number(a[0]));
         for (const w of app.windows()) {
-          const u = w.tabs.url();
-          if (u.length === 1 && (u[0] === a[1] || u[0].startsWith(a[1] + "/"))) {
-            if (a[2] === "reload") w.tabs[0].reload();
-            w.index = 1;
-            app.activate();
+          let u;
+          try { u = w.tabs.url(); } catch (_) { continue; }
+          if (u.length === 1 && u[0] && (u[0] === a[1] || u[0].startsWith(a[1] + "/"))) {
+            // 已找到窗口，个别操作失败也不要重复开窗。
+            try { $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0])).unhide; } catch (_) {}
+            try { w.minimized = false; } catch (_) {}
+            try { if (a[2] === "reload") w.tabs[0].reload(); } catch (_) {}
+            try { w.index = 1; } catch (_) {}
+            try { app.activate(); } catch (_) {}
             return "FOUND";
           }
         }
@@ -1593,19 +1605,19 @@ focus_chrome_window() {
   return 1
 }
 
-# 把刚打开的 Chrome 窗口放到鼠标所在的屏幕。Chrome 按「主机名」记窗口位置，不分端口，
-# 启动器和所有桌面共用一份：启动器在副屏时，桌面也会开到副屏，全屏也就落在副屏。用法：place_chrome_window <网址>
+# 等新窗口出现，放到鼠标所在的屏幕。浏览器按主机名记位置，不分端口。
 place_chrome_window() {
   local pid n
   for n in 1 2 3 4 5 6 7 8; do
-    for pid in $(pgrep -x "Google Chrome" 2>/dev/null); do
+    for pid in $(pgrep -x "$2" 2>/dev/null); do
       if /usr/bin/perl -e 'alarm 3; exec @ARGV' osascript -l JavaScript -e '
         ObjC.import("AppKit");
         function run(a) {
           const app = Application(Number(a[0]));
           for (const w of app.windows()) {
-            const u = w.tabs.url();
-            if (u.length !== 1 || !(u[0] === a[1] || u[0].startsWith(a[1] + "/"))) continue;
+            let u;
+            try { u = w.tabs.url(); } catch (_) { continue; }
+            if (u.length !== 1 || !u[0] || !(u[0] === a[1] || u[0].startsWith(a[1] + "/"))) continue;
             const m = $.NSEvent.mouseLocation, all = $.NSScreen.screens, h = all.objectAtIndex(0).frame.size.height;
             for (let i = 0; i < all.count; i++) {
               const f = all.objectAtIndex(i).frame, v = all.objectAtIndex(i).visibleFrame;
@@ -1628,24 +1640,24 @@ place_chrome_window() {
   return 0
 }
 
-open_desktop() {
-  local reload=''
+open_desktop() (
+  local url="http://127.0.0.1:$1" browser reload=''
   [ "${NO_BROWSER:-0}" = 1 ] && return 0
-  # 窗口还开着就调到最前，不再多开一个（同一个桌面开两个窗口会互相抢分辨率）；「重启桌面」后顺便刷新
-  [ "${GC_REUSE_WINDOW:-0}" != 1 ] || reload=reload
-  if focus_chrome_window "http://127.0.0.1:$1" "$reload"; then return 0; fi
-  if [ -d "/Applications/Google Chrome.app" ]; then
-    open -na "Google Chrome" --args "--app=http://127.0.0.1:$1"
-    place_chrome_window "http://127.0.0.1:$1"
-  elif [ -d "/Applications/Microsoft Edge.app" ]; then
-    open -na "Microsoft Edge" --args "--app=http://127.0.0.1:$1"
-  elif [ -d "/Applications/Chromium.app" ]; then
-    open -na "Chromium" --args "--app=http://127.0.0.1:$1"
-  else
-    echo "  ⚠ 未检测到 Chrome 或 Edge，已退回默认浏览器打开（Safari 会拦截自动读取剪贴板，建议安装 Chrome 或 Edge）。"
-    open "http://127.0.0.1:$1"
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  # 同一端口只处理一次打开请求，进程退出时自动释放锁。
+  exec 9>>"${TMPDIR:-/tmp}/goldcage-$UID-desktop-$1.lock" || return 1
+  /usr/bin/perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&9 || return 0
+  if ! browser="$(chrome_browser)"; then
+    echo "  ⚠ 未检测到 Chrome、Edge 或 Chromium，已退回默认浏览器打开（Safari 会拦截自动读取剪贴板，建议安装 Chrome 或 Edge）。"
+    open "$url"
+    return
   fi
-}
+  [ "${GC_REUSE_WINDOW:-0}" != 1 ] || reload=reload
+  if focus_chrome_window "$url" "$reload" "$browser"; then return 0; fi
+  open -na "$browser" --args "--app=$url" || return 1
+  # 后台定位期间继续持锁，避免启动器排队的第二次点击重复开窗。
+  place_chrome_window "$url" "$browser" </dev/null >/dev/null 2>&1 &
+)
 
 # 自动完成容器到这台 Mac 的免密 SSH 公钥授权与 hostrun 配置（默认开启，已打通时快速跳过）
 # 互通关闭后收回授权：先从本机 authorized_keys 删掉这套环境的公钥，再删容器里的私钥。
@@ -1852,7 +1864,7 @@ start_instance() {
   port="$(get_env DESKTOP_PORT)"; port="${port:-3000}"
   echo
   echo "======== 实例 $INSTANCE ========"
-  # 容器常驻后台：已经在运行也先校验出口 IP 是否变动或落入不支持地区，通过后再打开窗口
+  # 已在运行的环境也先校验出口 IP 和地区，通过后再打开窗口
   if [ "$running" = 1 ] && curl -s -o /dev/null -m 2 "http://127.0.0.1:$port"; then
     check_and_lock_region_ip
     echo "实例 $INSTANCE 已在运行，正在打开桌面..."
@@ -1905,71 +1917,25 @@ start_instance() {
 }
 
 # ---------- 桌面图标 ----------
-# 第一次启动成功后，在桌面放一个「GoldCage 金丝笼」小程序，双击直接用 Chrome 的独立窗口打开桌面网页
-# （Docker Desktop 开机自启、容器常驻后台，所以不经过脚本）。端口变了会自动更新；
-# 用户自己删掉后不再放回（默认实例的 .env 里记 DESKTOP_SHORTCUT=1）；作者自用时不放。
-# shellcheck disable=SC2016  # 生成的小程序里 $URL 要原样保留
-desktop_app_script() {
-  printf '%s\n' '#!/bin/bash' \
-    '# GoldCage 桌面图标（由 mac/start.command 生成）：打开前先静默校验出口 IP，未变时直接用独立窗口打开，变化或异常时弹窗确认' \
-    "URL='$1'" \
-    "REPO='$2'" \
-    'if [ -f "$REPO/.env" ] && [ -f "$REPO/proxy/sing-box.json" ]; then' \
-    '  locked="$(grep -E "^BOX_LOCKED_IP=" "$REPO/.env" 2>/dev/null | tail -n1 | cut -d= -f2-)"' \
-    '  raw="$(cd "$REPO" && docker compose exec -T desktop curl -fsSL -m 5 https://ipinfo.io/json 2>/dev/null || true)"' \
-    '  if [ -z "$raw" ]; then' \
-    '    ob_type="$(sed -nE "/\"outbounds\"/,/\}/ s/.*\"type\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" "$REPO/proxy/sing-box.json" | head -n1)"' \
-    '    if [ "$ob_type" = "socks" ]; then' \
-    '      host="$(sed -nE "/\"outbounds\"/,/\}/ s/.*\"server\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" "$REPO/proxy/sing-box.json" | head -n1)"' \
-    '      port="$(sed -nE "/\"outbounds\"/,/\}/ s/.*\"server_port\"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p" "$REPO/proxy/sing-box.json" | head -n1)"' \
-    '      [ -z "$host" ] || [ "$host" = "host.docker.internal" ] && host="127.0.0.1"' \
-    '      raw="$(curl -fsSL -m 5 --socks5-hostname "${host}:${port}" https://ipinfo.io/json 2>/dev/null || true)"' \
-    '    fi' \
-    '  fi' \
-    '  ip="$(printf "%s\n" "$raw" | sed -nE "s/.*\"ip\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*/\1/p" | head -n1)"' \
-    '  cc="$(printf "%s\n" "$raw" | sed -nE "s/.*\"country\"[[:space:]]*:[[:space:]]*\"([A-Z]{2})\".*/\1/p" | head -n1)"' \
-    '  bad_msg=""' \
-    '  case "$cc" in CN|HK|MO|RU|BY|IR|KP|CU|SY|VE|MM|AF|SD|SS|SO|LY|YE|ER|CF|CD|ML|NI)' \
-    '    bad_msg="检测到当前出口地区（${ip} · ${cc}）属于 Claude 官方不支持的地区！继续打开极易触发风控封号。" ;;' \
-    '  esac' \
-    '  if [ -z "$bad_msg" ] && [ -n "$locked" ] && [ -n "$ip" ] && [ "$ip" != "$locked" ]; then' \
-    '    bad_msg="检测到出口 IP 已发生变化：\n原锁定 IP：${locked}\n当前新 IP：${ip}（${cc}）\n（继续打开不会修改容器内已锁定的地区/城市时区）"' \
-    '  elif [ -z "$ip" ]; then' \
-    '    bad_msg="未能探测到当前网络出口 IP，节点或代理可能未连通。"' \
-    '  fi' \
-    '  if [ -n "$bad_msg" ]; then' \
-    '    btn="$(osascript -e "button returned of (display dialog \"${bad_msg}\n\n是否接受风险继续打开？\" with title \"GoldCage 出口 IP 安全拦截\" buttons {\"阻断并取消\", \"接受风险打开\"} default button 1 with icon caution)" 2>/dev/null || echo "阻断并取消")"' \
-    '    if [ "$btn" != "接受风险打开" ]; then' \
-    '      (cd "$REPO" && docker compose stop desktop >/dev/null 2>&1 || true)' \
-    '      exit 0' \
-    '    fi' \
-    '    if [ -n "$ip" ] && [ -z "$(case "$cc" in CN|HK|MO|RU|BY|IR|KP|CU|SY|VE|MM|AF|SD|SS|SO|LY|YE|ER|CF|CD|ML|NI) echo 1;; esac)" ]; then' \
-    '      (cd "$REPO" && . mac/lib-dirs.sh && set_env BOX_LOCKED_IP "$ip") >/dev/null 2>&1 || true' \
-    '    fi' \
-    '  fi' \
-    'fi' \
-    'if [ -d "/Applications/Google Chrome.app" ]; then open -na "Google Chrome" --args "--app=$URL"' \
-    'elif [ -d "/Applications/Microsoft Edge.app" ]; then open -na "Microsoft Edge" --args "--app=$URL"' \
-    'elif [ -d "/Applications/Chromium.app" ]; then open -na "Chromium" --args "--app=$URL"' \
-    'else open "$URL"; fi'
-}
-
+# 桌面图标打开控制面板。用户删掉后不再放回，作者自用时不放。
 ensure_desktop_app() {
-  local app="$HOME/Desktop/GoldCage 金丝笼.app" exe port want img saved="$ENV_FILE" isnew=1
+  local app="$HOME/Desktop/GoldCage 金丝笼.app" exe want img ENV_FILE=.env isnew=1
   [ -d "$HOME/Desktop" ] || return 0
   if is_author; then return 0; fi
   exe="$app/Contents/MacOS/GoldCage"
-  ENV_FILE=.env
-  port="$(get_env DESKTOP_PORT)"
-  want="$(desktop_app_script "http://127.0.0.1:${port:-3000}" "$PWD")"
+  want="$(printf '%s\n' '#!/bin/bash' \
+    'for app in /Applications/GoldCage.app "$HOME/Applications/GoldCage.app"; do' \
+    '  if [ -d "$app" ]; then open "$app" && exit 0; fi' \
+    'done' \
+    "exec /bin/bash $(printf '%q' "$PWD/mac/launcher.command")")"
   if [ -d "$app" ]; then
     isnew=0
-    if [ "$(cat "$exe" 2>/dev/null)" = "$want" ]; then ENV_FILE="$saved"; return 0; fi
+    if [ "$(cat "$exe" 2>/dev/null)" = "$want" ]; then return 0; fi
   elif [ -n "$(get_env DESKTOP_SHORTCUT)" ]; then
-    ENV_FILE="$saved"; return 0
+    return 0
   fi
   rm -rf "$app"
-  if ! mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"; then ENV_FILE="$saved"; return 0; fi
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" || return 0
   cat > "$app/Contents/Info.plist" <<'EOS'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1995,8 +1961,7 @@ EOS
   rm -rf "$img"
   touch "$app"
   set_env DESKTOP_SHORTCUT 1
-  ENV_FILE="$saved"
-  if [ "$isnew" = 1 ]; then echo "已在桌面放了「GoldCage 金丝笼」图标，以后双击它就能直接打开。"; fi
+  if [ "$isnew" = 1 ]; then echo "已在桌面放了「GoldCage 金丝笼」图标，双击即可打开控制面板。"; fi
   return 0
 }
 
@@ -2036,44 +2001,28 @@ build_dock_app() {
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$1" >/dev/null 2>&1 || true
 }
 
-# 每个环境一个应用，桌面打开后程序坞里就有它自己的图标；点图标时交给启动器处理（窗口还在就调到最前，否则先核验出口再打开）。
-# 用法：show_desktop_app <环境 ID> <显示名称>
-show_desktop_app() {
-  local dir="$HOME/Applications/GoldCage" name bid app old want
-  name="$(printf %s "$2" | tr '/:' '--' | sed 's/^\.*//')"; name="${name:-$1} · Claude 桌面"
-  bid="local.goldcage.desktop.$(printf %s "$1" | tr -c 'A-Za-z0-9-' '-')"
-  app="$dir/$name.app"
-  want="$(printf '%s\n' \
-    '#!/bin/bash' \
-    '# desktop-app-rev 1' \
-    'export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"' \
-    "REPO='$(printf %s "$PWD" | sed "s/'/'\\\\''/g")'" \
-    'cd "$REPO" 2>/dev/null || { echo "找不到 GoldCage 文件夹，可能已移动或删除。"; exit 1; }' \
-    "exec /bin/bash mac/open-desktop.sh '$1'")"
-  mkdir -p "$dir" 2>/dev/null || return 0
-  if [ ! -d "$app" ] || [ "$(cat "$app/Contents/Resources/launch.sh" 2>/dev/null)" != "$want" ]; then
-    remove_desktop_app "$1"   # 改过名的环境，旧名字的应用一并清掉
-    build_dock_app "$app" "$bid" "$name" "$want" docs/assets/avatar.png || return 0
-  fi
-  # 已在程序坞里就不再唤起，否则会反复触发
-  if ! desktop_app_running "$app"; then open -g "$app" >/dev/null 2>&1 || true; fi
-  return 0
-}
-
-desktop_app_running() { ps -axo command= | grep -Fxq "$1/Contents/MacOS/applet"; }
-
-# 从程序坞移走某个环境的图标；加 keep 只退出、保留应用。用法：remove_desktop_app <环境 ID> [keep]
-remove_desktop_app() {
-  local bid app pid
-  bid="local.goldcage.desktop.$(printf %s "$1" | tr -c 'A-Za-z0-9-' '-')"
-  for app in "$HOME/Applications/GoldCage"/*.app; do
-    [ -d "$app" ] || continue
-    [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null)" = "$bid" ] || continue
-    pid="$(ps -axo pid=,command= | awk -v c="$app/Contents/MacOS/applet" '{p=$1; sub(/^ *[0-9]+ /,""); if ($0==c) print p}')"
-    [ -z "$pid" ] || kill $pid 2>/dev/null || true
-    [ "${2:-}" = keep ] || rm -rf "$app"
+# 只清理本目录生成的旧环境应用，不执行旧脚本。
+cleanup_legacy_desktop_apps() {
+  [ -n "${HOME:-}" ] || return 0
+  local dir="$HOME/Applications/GoldCage" app plist launch repo pid
+  [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$HOME/Applications" ] || return 0
+  repo="REPO='$(printf %s "$PWD" | sed "s/'/'\\\\''/g")'"
+  for app in "$dir"/*.app; do
+    [ -d "$app" ] && [ ! -L "$app" ] && [ ! -L "$app/Contents" ] || continue
+    plist="$app/Contents/Info.plist"
+    launch="$app/Contents/Resources/launch.sh"
+    [ -f "$plist" ] && [ ! -L "$plist" ] || continue
+    [ -f "$launch" ] && [ ! -L "$launch" ] && [ ! -L "$app/Contents/Resources" ] || continue
+    case "$(plutil -extract CFBundleIdentifier raw "$plist")" in
+      local.goldcage.desktop.*) ;;
+      *) continue ;;
+    esac
+    [ "$(grep '^REPO=' "$launch")" = "$repo" ] || continue
+    pid="$(ps -axo pid=,command= | GC_APPLET="$app/Contents/MacOS/applet" awk '{p=$1; sub(/^ *[0-9]+ /,""); if ($0==ENVIRON["GC_APPLET"]) print p}')"
+    [ -z "$pid" ] || kill $pid || true
+    rm -rf "$app" || true
   done
-  return 0
+  rmdir "$dir" || true
 }
 
 # 在本机 /Applications/GoldCage.app（无写权限时退回 ~/Applications/GoldCage.app）安装原生独立应用。

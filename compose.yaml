@@ -35,7 +35,8 @@ services:
     ports:
       # 只绑定本机回环地址，局域网其他设备连不上这个桌面
       - "127.0.0.1:${DESKTOP_PORT:-3000}:3000"
-    restart: unless-stopped
+    # 手动停止桌面也会返回 137，使用 on-failure 会让它随 Docker 再次启动。
+    restart: "no"
 
   desktop:
     build:
@@ -117,7 +118,7 @@ services:
       - ${DOWNLOADS_DIR:-scratch-downloads}:/workspace/Downloads
       - ${CODE_DIR:-scratch-code}:/workspace/code
     mem_limit: ${MEM_LIMIT:-8g}
-    restart: unless-stopped
+    restart: "no"
 
 volumes:
   # 设为 external 保护关键数据（登录态、Chrome 资料、Claude Code、SSH 密钥、身份文件），

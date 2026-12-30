@@ -177,6 +177,8 @@ GoldCage 防的是：Claude 和它打开的网页通过常见途径读到宿主�
 
 ## 11. 启动与运维流程
 
+`net` 和 `desktop` 均设为 `restart: "no"`，环境不会随 Docker 自动启动。请从控制面板启动环境，异常退出后也请从面板重新启动。
+
 **容器启动顺序**（linuxserver 的 s6 初始化）：
 1. `05-locale-proxy`：锁定时区和语言；
 2. `10-identity`：生成或恢复 machine-id 和硬件身份（`/config/.identity`），有 DMI 时写入覆盖层；
@@ -200,6 +202,11 @@ GoldCage 防的是：Claude 和它打开的网页通过常见途径读到宿主�
 | `rebuild` | 更新镜像。Mac：给当前镜像打回滚标签 → 构建 → 停止桌面 → 把数据卷备份到 `~/goldcage-backups/` → 重建 → 自检，失败自动回滚，`--check` 只检查。Windows：拉取最新的底座镜像并重新构建 → 用新镜像重启 |
 
 Mac 脚本都可以在终端里带实例名运行，例如 `mac/start.command work`；`rebuild` 还接受 `--check`。
+
+**macOS 窗口与图标**
+
+- 桌面上的「GoldCage 金丝笼」图标打开已安装的 `GoldCage.app` 控制面板，未安装时运行本目录的 `mac/launcher.command`。启动器只清理 `~/Applications/GoldCage` 下标识以 `local.goldcage.desktop.` 开头、启动脚本指向本目录的旧环境应用。
+- 桌面在面板外按 Chrome、Edge、Chromium 的顺序选择浏览器，用 `--app` 打开独立窗口。启动器按端口加锁，用完整地址匹配单标签窗口，恢复隐藏或最小化的窗口并置前。重启环境时还会刷新窗口。浏览器拒绝自动化权限时回退到新开窗口。
 
 **数据持久化**：除 `/config` 数据卷和挂载的宿主机目录外，容器里的改动在重建后都会丢失。数据卷设为 `external: true`，`docker compose down -v` 也删不掉它。
 
