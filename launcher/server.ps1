@@ -41,7 +41,8 @@ function Test-LocalPort([int]$P) {
     try { return ($c.ConnectAsync('127.0.0.1', $P).Wait(350) -and $c.Connected) } catch { return $false } finally { $c.Close() }
 }
 
-function Open-AppWindow([string]$Url, [string]$Size = '1160,800', [switch]$IsolatedApp) {
+function Open-AppWindow {
+    param([string]$Url, [string]$Size = '1160,800', [switch]$IsolatedApp)
     $pf86 = ${env:ProgramFiles(x86)}
     $candidates = @(
         "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
@@ -244,14 +245,15 @@ if (-not $Daemon) {
         Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
     }
 
-    $daemon = $null; $why = ''
+    $daemonProc = $null; $why = ''
     try {
-        $daemon = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru -ErrorAction Stop -ArgumentList @(
+        $daemonProc = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru -ErrorAction Stop -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Daemon', '-ListenPort', "$ListenPort"
         )
+        [void]$daemonProc.Handle   # 进程退出前保留句柄，便于读取退出码
     } catch { $why = $_.Exception.Message }
 
-    for ($i = 0; $i -lt 110 -and $daemon; $i++) {
+    for ($i = 0; $i -lt 110 -and $daemonProc; $i++) {
         if (Test-Path -LiteralPath $StateFile) {
             $st = (Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8).Trim()
             if ($st -match '^(\d+):(\d+)$') {
@@ -267,7 +269,7 @@ if (-not $Daemon) {
                 } catch { }
             }
         }
-        if ($daemon.HasExited) { $why = "后台服务启动后就退出了（退出码 $($daemon.ExitCode)）"; break }
+        if ($daemonProc.HasExited) { $why = "后台服务启动后就退出了（退出码 $($daemonProc.ExitCode)）"; break }
         Start-Sleep -Milliseconds 180
     }
     if (-not $why) { $why = '后台服务一直没有回应' }
@@ -802,7 +804,8 @@ function Get-EnvSettings($Map, [int]$DefaultPort) {
     }
 }
 
-function ConvertTo-SharedDir($Value) {
+function ConvertTo-SharedDir {
+    param($Value)
     if ($Value -isnot [string] -or $Value -match '[\p{Cc}$"''#\x60]') { throw '目录不能包含特殊符号或控制字符' }
     $dir = $Value.Trim().Replace('\', '/')
     if (-not $dir) { return '' }
@@ -1241,7 +1244,8 @@ function Start-LauncherTask([string[]]$PsArgs, [switch]$IsUpdate) {
     return $tid
 }
 
-function Send-HttpResponse($Stream, [string]$Status, [string]$ContentType, [byte[]]$BodyBytes) {
+function Send-HttpResponse {
+    param($Stream, [string]$Status, [string]$ContentType, [byte[]]$BodyBytes)
     $hdr = "HTTP/1.1 $Status`r`nContent-Type: $ContentType`r`nContent-Length: $($BodyBytes.Length)`r`nCache-Control: no-store`r`nX-Content-Type-Options: nosniff`r`nConnection: close`r`n`r`n"
     $hdrBytes = [Text.Encoding]::ASCII.GetBytes($hdr)
     $Stream.Write($hdrBytes, 0, $hdrBytes.Length)
@@ -1249,7 +1253,8 @@ function Send-HttpResponse($Stream, [string]$Status, [string]$ContentType, [byte
     $Stream.Flush()
 }
 
-function Send-JsonResponse($Stream, [string]$Status, $Obj) {
+function Send-JsonResponse {
+    param($Stream, [string]$Status, $Obj)
     $json = $Obj | ConvertTo-Json -Depth 12 -Compress
     Send-HttpResponse $Stream $Status 'application/json; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($json))
 }
@@ -1260,6 +1265,15 @@ $env:GC_PANEL = '1'   # 任务由面板发起：启动被拦下时输出 GC_BLOC
 while ($true) {
     $client = $null
     try {
+        if ($Pickers.Count) {
+            $Pickers = @(foreach ($job in $Pickers) {
+                if (-not $job.Async.IsCompleted) { $job; continue }
+                try { [void]$job.Worker.EndInvoke($job.Async) } catch { }
+                finally { $job.Worker.Dispose() }
+            })
+            # 空闲时也回收已完成的后台任务。
+            if ($Pickers.Count -and -not $Listener.Server.Poll(250000, [Net.Sockets.SelectMode]::SelectRead)) { continue }
+        }
         $client = $Listener.AcceptTcpClient()
         $stream = $client.GetStream()
         $stream.ReadTimeout = 15000
@@ -1409,11 +1423,11 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                 $worker = [powershell]::Create()
                 [void]$worker.AddScript({
                     param($client, $stream, $enc, $defs)
-                    foreach ($name in $defs.Keys) { Set-Item -LiteralPath "function:$name" -Value ([scriptblock]::Create($defs[$name])) }
                     try {
+                        foreach ($name in $defs.Keys) { Set-Item -LiteralPath "function:$name" -Value ([scriptblock]::Create($defs[$name])) -ErrorAction Stop }
                         $pOut = (& powershell.exe -NoProfile -STA -WindowStyle Hidden -EncodedCommand $enc 2>$null) -join "`n"
                         if ($pOut -match '(?m)^PICKED\|(.+)$') {
-                            try { $reply = @{ ok = $true; path = (ConvertTo-SharedDir $Matches[1].Trim()) } }
+                            try { $reply = @{ ok = $true; path = (ConvertTo-SharedDir ($Matches[1].Trim())) } }
                             catch { $reply = @{ ok = $false; error = $_.Exception.Message } }
                         } elseif ($pOut -match '(?m)^CANCEL$') {
                             $reply = @{ ok = $true; cancelled = $true }
@@ -1426,8 +1440,8 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                 $defs = @{}
                 foreach ($name in @('ConvertTo-SharedDir', 'Send-HttpResponse', 'Send-JsonResponse')) { $defs[$name] = (Get-Command $name).Definition }
                 foreach ($arg in @($client, $stream, $enc, $defs)) { [void]$worker.AddArgument($arg) }
-                $Pickers = @($Pickers | Where-Object { $_ -and $_.InvocationStateInfo.State -eq 'Running' }) + $worker
-                [void]$worker.BeginInvoke()
+                try { $async = $worker.BeginInvoke() } catch { $worker.Dispose(); throw }
+                $Pickers += @{ Worker = $worker; Async = $async }
                 $client = $null; continue
             }
 
@@ -1513,6 +1527,7 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                         $bName = "goldcage-pc-$PID-" + (Get-Random -Minimum 1000 -Maximum 9999)
                         $mSrc = ($tmpMix -replace '\\', '/')
                         docker run -d --rm --name $bName --add-host "host.docker.internal:host-gateway" -p "127.0.0.1:${bp}:1080" -v "${mSrc}:/etc/sing-box/config.json:ro" ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/config.json *> $null
+                        if ($LASTEXITCODE -ne 0) { $bName = ''; throw '无法启动测试容器，请检查 Docker 和端口占用' }
                         for ($w = 0; $w -lt 25; $w++) { if (Test-LocalPort $bp) { break }; Start-Sleep -Milliseconds 200 }
                         $testProxy = "127.0.0.1:$bp"
                     } else {
@@ -1531,6 +1546,7 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                             $bName = "goldcage-pc-$PID-" + (Get-Random -Minimum 1000 -Maximum 9999)
                             $mSrc = ($tmpMix -replace '\\', '/')
                             docker run -d --rm --name $bName --add-host "host.docker.internal:host-gateway" -p "127.0.0.1:${bp}:1080" -v "${mSrc}:/etc/sing-box/config.json:ro" ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/config.json *> $null
+                            if ($LASTEXITCODE -ne 0) { $bName = ''; throw '无法启动测试容器，请检查 Docker 和端口占用' }
                             for ($w = 0; $w -lt 25; $w++) { if (Test-LocalPort $bp) { break }; Start-Sleep -Milliseconds 200 }
                             $testProxy = "127.0.0.1:$bp"
                         }
@@ -1552,6 +1568,7 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                     $ip = [string]$go.ip
                     if (-not $go.ip) { throw '没有查到出口 IP 的归属地，请稍后重试' }
                     $cc = $(if ($go.country -and $go.country.Length -eq 2) { [string]$go.country } else { [string]$go.country_code }).ToUpperInvariant()
+                    if ($cc -cnotmatch '^[A-Z]{2}$') { throw '没有查到出口 IP 的归属地，请稍后重试' }
                     $tz = [string]$go.timezone
                     $ct = if ($go.city -and $go.region -and $go.city -ne $go.region) { "$($go.city), $($go.region)" } else { [string]$go.city }
                     $unsup = ($cc -in $UnsupportedCountries)
@@ -1848,7 +1865,30 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                     }
                     Send-JsonResponse $stream '200 OK' @{ ok = $true; opened = $true; url = "http://127.0.0.1:$prt" }
                 } elseif ($act -eq 'open-window') {
-                    # 独立应用窗口，无标签栏和地址栏；出口核验由前端先调 open 完成
+                    # 出口核验由前端先调 open 完成。等锁和识别新窗口都在后台进行。
+                    try {
+                        $worker = [powershell]::Create()
+                        [void]$worker.AddScript({
+                            param($client, $stream, $file, $prt, $defs)
+                            try {
+                                foreach ($name in $defs.Keys) { Set-Item -LiteralPath "function:$name" -Value ([scriptblock]::Create($defs[$name])) -ErrorAction Stop }
+                                try {
+                                    try { & $file -WindowPort $prt -ErrorAction Stop }
+                                    catch { Open-AppWindow "http://127.0.0.1:$prt" '1440,900' }
+                                    $reply = @{ ok = $true; launched = $true }
+                                } catch {
+                                    $reply = @{ ok = $false; error = "打开桌面窗口失败：$($_.Exception.Message)" }
+                                }
+                                Send-JsonResponse $stream '200 OK' $reply
+                            } finally { $client.Close() }
+                        }.ToString())
+                        $defs = @{}
+                        foreach ($name in @('Open-AppWindow', 'Send-HttpResponse', 'Send-JsonResponse')) { $defs[$name] = (Get-Command $name).Definition }
+                        foreach ($arg in @($client, $stream, $GoldCagePs1, $prt, $defs)) { [void]$worker.AddArgument($arg) }
+                        try { $async = $worker.BeginInvoke() } catch { $worker.Dispose(); throw }
+                        $Pickers += @{ Worker = $worker; Async = $async }
+                        $client = $null; continue
+                    } catch { }
                     try {
                         Open-AppWindow "http://127.0.0.1:$prt" '1440,900'
                         Send-JsonResponse $stream '200 OK' @{ ok = $true; launched = $true }
