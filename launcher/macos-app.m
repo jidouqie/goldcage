@@ -11,6 +11,7 @@
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, copy) NSString *repoPath;
 @property (nonatomic, assign) NSInteger launcherPort;
+@property (nonatomic, copy) NSString *panelVersion;
 @property (nonatomic, assign) BOOL bootingBackend;
 @end
 
@@ -140,7 +141,8 @@
     [self ensureBackendAndLoad:YES];
 }
 
-- (NSInteger)probeActiveLauncherPort {
+- (NSInteger)probeActiveLauncherPort:(NSString **)version {
+    *version = nil;
     NSString *stateFile = [self.repoPath stringByAppendingPathComponent:@".launcher-state"];
     NSString *raw = [NSString stringWithContentsOfFile:stateFile encoding:NSUTF8StringEncoding error:nil];
     if (!raw) return 0;
@@ -157,19 +159,22 @@
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                                    timeoutInterval:1.2];
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block BOOL alive = NO;
+    __block NSString *runningVersion = nil;
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
                                                                  completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
         if (!err && http.statusCode == 200 && data.length > 0) {
-            NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            if (s && [s containsString:@"\"ok\""]) alive = YES;
+            NSDictionary *ping = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([ping isKindOfClass:[NSDictionary class]] && [ping[@"ok"] boolValue]) {
+                runningVersion = [ping[@"version"] isKindOfClass:[NSString class]] ? ping[@"version"] : @"";
+            }
         }
         dispatch_semaphore_signal(sem);
     }];
     [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
-    return alive ? port : 0;
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)))) return 0;
+    *version = runningVersion;
+    return runningVersion ? port : 0;
 }
 
 // 服务一次只处理一个请求，忙的时候不回应 ping；进程还在就不算停止
@@ -212,14 +217,18 @@
     NSInteger loadedPort = [self.webView.URL.host isEqualToString:@"127.0.0.1"] ? [self.webView.URL.port integerValue] : 0;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSInteger port = [self probeActiveLauncherPort];
+        NSString *version = nil;
+        NSInteger port = [self probeActiveLauncherPort:&version];
+        NSString *file = [self.repoPath stringByAppendingPathComponent:@"VERSION"];
+        NSString *installed = [[NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]
+                               stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (port <= 0 || (installed.length && ![installed isEqualToString:version])) {
+            [self startBackendViaLauncherScript];
+            port = [self probeActiveLauncherPort:&version];
+        }
         // 面板已经打开、服务只是在忙：保留当前页面，别丢掉正在填写的内容
         if (port <= 0 && !forceReload && loadedPort > 0 && [self launcherProcessAliveOnPort:loadedPort]) {
             port = loadedPort;
-        }
-        if (port <= 0) {
-            [self startBackendViaLauncherScript];
-            port = [self probeActiveLauncherPort];
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -245,7 +254,9 @@
             NSURL *curURL = self.webView.URL;
             BOOL alreadyLoaded = (curURL && [curURL.host isEqualToString:@"127.0.0.1"] && [curURL.port integerValue] == port);
 
-            if (forceReload || portChanged || !alreadyLoaded) {
+            // 原端口替换成功才刷新，旧服务因任务延后切换时保留表单。
+            if (forceReload || portChanged || !alreadyLoaded || (version && ![version isEqualToString:self.panelVersion])) {
+                self.panelVersion = version;
                 NSURLRequest *req = [NSURLRequest requestWithURL:panelURL
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                                  timeoutInterval:15.0];

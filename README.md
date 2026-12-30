@@ -146,12 +146,11 @@
      ditto "$HOME/Downloads/goldcage-main" "$HOME/code/goldcage"
      ```
 
-2. 更新完文件后，先保存工作，再重启一次电脑。只关掉窗口，启动器仍会使用后台运行的旧版面板。
-3. 在旧文件夹里双击一次 `启动器-Mac.command`（Mac）或 `启动器-Windows.bat`（Windows）。如果 Docker 没在运行，点「启动 Docker」。
-4. 旧版创建的环境可能已随 Docker 启动。请在面板里逐一查看环境状态。
+2. 等面板里的任务结束后，在旧文件夹里双击一次 `启动器-Mac.command`（Mac）或 `启动器-Windows.bat`（Windows），面板就会切换到新版。如果 Docker 没在运行，点「启动 Docker」。
+3. 旧版创建的环境可能已随 Docker 启动。请在面板里逐一查看环境状态。
    - 显示「运行中」的环境仍需重启一次。点环境右侧的「更多」（⋯）→「重启桌面」→「重启」。
    - 显示「已停止」的环境，点「启动」即可。
-5. 双击 `mac/rebuild.command`（Mac）或 `windows\rebuild.bat`（Windows）重建桌面镜像。有多套环境时，按提示选一套。
+4. 双击 `mac/rebuild.command`（Mac）或 `windows\rebuild.bat`（Windows）重建桌面镜像。有多套环境时，按提示选一套。
 
    部分修复要重建镜像才会生效。手动升级后，面板不会提示「重建镜像」。重建会重启选中的桌面，保留登录数据。其他共用这个镜像的环境下次重启时才会用上新镜像。
 

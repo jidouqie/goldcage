@@ -7,7 +7,7 @@ if [ "${1:-}" != --isolated ]; then
 fi
 cd "$(dirname "$0")/.."
 src="$PWD"
-work="$(mktemp -d "$src/.regressions.XXXXXXXX")"
+work="$(mktemp -d "$src/.regressions.测试 目录.XXXXXXXX")"
 title="准备临时项目"
 
 cleanup() {
@@ -239,13 +239,15 @@ if (-e 'pick-missing') {
 }
 PERL
 chmod +x bin/picker
-awk '/^start_or_reuse_launcher\(\)/,/^}/ {
+cp "$src/VERSION" .
+awk '/^launcher_action\(\)/,/^open_or_reload_launcher_window\(\)/ {
+  if (/^open_or_reload_launcher_window/) exit
   gsub("/tmp/goldcage-launcher.log", "launcher.log"); print
 }' "$src/mac/launcher.command" > start.sh
 . ./start.sh
 export LAUNCHER_PORT=0
 # 若恢复信号失效，避免跟着启动器重试满 60 轮。
-perl -e 'my $parent = getppid; sleep 40; kill "TERM", $parent if getppid == $parent' &
+perl -e 'my $parent = getppid; sleep 60; kill "TERM", $parent if getppid == $parent' &
 nohup() {
   exec /usr/bin/perl -MPOSIX -e '
     POSIX::setsid() or die $!;
@@ -351,5 +353,140 @@ for want in 0 1; do
   save_settings "$((1-want))"
   [[ ! -s .settings-pending ]] || die "原样保存仍有待生效设置"
 done
+stop_server
+passed
+
+title="旧端口已关闭且进程号被占用时立即启动，保留无关进程"
+sleep 30 &
+unrelated=$!
+echo "$unrelated:${LAUNCHER_URL##*:}" > .launcher-state
+before=$SECONDS
+start_or_reuse_launcher </dev/null
+server=$!
+[[ $((SECONDS - before)) -lt 6 ]] || die "错误地等待了无关进程"
+check_server
+kill -0 "$unrelated"
+kill "$unrelated"
+wait "$unrelated" 2>/dev/null || :
+stop_server
+passed
+
+title="状态文件损坏时启动新服务"
+echo 'broken' > .launcher-state
+start_or_reuse_launcher </dev/null
+server=$!
+check_server
+stop_server
+passed
+
+title="没有版本号的旧服务使用相对路径，不能误停其他目录的服务或状态文件里的无关进程"
+mv launcher/server.pl launcher/current.pl
+sed 's/, version => \$BOOT_VERSION//' launcher/current.pl > launcher/server.pl
+nohup /usr/bin/perl launcher/server.pl >launcher.log 2>&1 &
+server=$!
+for i in {1..50}; do
+  if [[ -s .launcher-state && $(<.launcher-state) == "$server:"* ]]; then break; fi
+  sleep 0.1
+done
+mv launcher/current.pl launcher/server.pl
+IFS=: read -r old_pid old_port < .launcher-state
+old_url="http://127.0.0.1:$old_port"
+LAUNCHER_URL="$old_url"
+check_server
+perl -MJSON::PP -e 'die "legacy ping\n" if exists decode_json(<>)->{version}' ping.json
+mkdir -p another/launcher another/.launcher-tasks
+cp launcher/server.pl another/launcher/
+cp VERSION .launcher-state another/
+(
+  cd another
+  start_or_reuse_launcher </dev/null
+  [[ $LAUNCHER_URL == "$old_url" && $(<.launcher-state) == "$server:${old_url##*:}" ]]
+)
+check_server
+sleep 30 &
+unrelated=$!
+echo "$unrelated:${old_url##*:}" > .launcher-state
+start_or_reuse_launcher </dev/null
+kill -0 "$unrelated"
+[[ $(<.launcher-state) == "$unrelated:${old_url##*:}" ]]
+kill "$unrelated"
+wait "$unrelated" 2>/dev/null || :
+echo "$server:${old_url##*:}" > .launcher-state
+check_server
+passed
+
+title="旧服务仍在重建时保留服务和任务，任务结束后再切换"
+echo 'for i in {1..120}; do [ ! -f finish ] || exit 0; sleep 0.1; done; exit 1' > mac/rebuild.command
+: > .env
+"${post[@]}" -d '{"action":"rebuild","instance":"default"}' "$LAUNCHER_URL/api/action" > task.json
+task="$(perl -MJSON::PP -e 'print decode_json(<>)->{task_id}' task.json)"
+[[ -n $task && -f .launcher-tasks/$task.log && ! -f .launcher-tasks/$task.exit ]]
+start_or_reuse_launcher </dev/null > busy.txt
+check_server
+[[ $(<busy.txt) == *任务结束* && ! -f .launcher-tasks/$task.exit ]]
+: > finish
+for i in {1..50}; do
+  [ ! -f ".launcher-tasks/$task.exit" ] || break
+  sleep 0.1
+done
+[[ $(<".launcher-tasks/$task.exit") == 0 ]]
+passed
+
+check_replacement() {
+  local previous="$server" token
+  token="$(<.launcher-token)"
+  start_or_reuse_launcher </dev/null
+  server=$!
+  [[ $server != "$previous" && $LAUNCHER_URL == "$old_url" && $(<.launcher-token) == "$token" ]]
+  if kill -0 "$previous" 2>/dev/null; then die "旧进程没有退出"; fi
+  [[ $(<servers) == "$previous"$'\n'"$server" ]]
+  echo "$server" > servers
+  check_server
+  perl -MJSON::PP -e 'die "version\n" unless decode_json(<STDIN>)->{version} eq shift' "$(<VERSION)" < ping.json
+}
+
+title="任务状态不明时保留服务，确认只是中断日志后允许替换"
+: > .launcher-tasks/crash.log
+mv .launcher-token token.saved
+start_or_reuse_launcher </dev/null > busy.txt
+check_server
+[[ $(<busy.txt) == *任务结束* ]]
+mv token.saved .launcher-token
+passed
+
+title="缺少版本号的服务在原端口替换，版本相同的服务复用"
+check_replacement
+start_or_reuse_launcher </dev/null > reuse.txt
+[[ ! -s reuse.txt ]]
+check_server
+passed
+
+title="读取启动时的版本，面板更新等待重启期间不抢占，手动升级后原端口替换"
+echo 9.8.7 > VERSION
+check_server
+perl -MJSON::PP -e 'die "version changed\n" unless decode_json(<STDIN>)->{version} eq shift' "$(<"$src/VERSION")" < ping.json
+mkdir -p .update/backup
+: > .update/backup/pending
+start_or_reuse_launcher </dev/null > busy.txt
+check_server
+rm .update/backup/pending
+check_replacement
+stop_server
+passed
+
+title="回滚助手占用写锁且旧进程已退出时，等助手拉起服务"
+nohup /usr/bin/perl -MFcntl=:flock -e '
+  open my $lock, ">>", ".update/write.lock" or die $!;
+  flock($lock, LOCK_EX) or die $!;
+  open my $flag, ">", "rolling-back" or die $!;
+  close $flag;
+  sleep 1;
+  exec "/usr/bin/perl", "launcher/server.pl" or die $!;
+' >launcher.log 2>&1 &
+server=$!
+for i in {1..50}; do [ ! -f rolling-back ] || break; sleep 0.1; done
+[[ -f rolling-back ]]
+start_or_reuse_launcher </dev/null
+check_server
 stop_server
 passed

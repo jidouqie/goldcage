@@ -51,6 +51,8 @@ my $REQ_PORT   = int($ENV{LAUNCHER_PORT} // 3399);
 my $STATE_FILE = "$ROOT/.launcher-state";
 my $TOKEN_FILE = "$ROOT/.launcher-token";
 my $TASK_DIR   = "$ROOT/.launcher-tasks";
+my $BOOT_VERSION = read_file_utf8('VERSION') // '';
+$BOOT_VERSION =~ s/^\s+|\s+$//g;
 my $BUILD_REV  = 'ukjMtITMt';
 mkdir(fs_bytes($TASK_DIR), 0700) unless d_exists($TASK_DIR);
 
@@ -1785,7 +1787,7 @@ while ($client = $server->accept()) {
         }
 
         if ($method eq 'GET' && $path eq '/api/ping') {
-            send_json($client, '200 OK', { ok => JSON::PP::true, pid => $$ });
+            send_json($client, '200 OK', { ok => JSON::PP::true, pid => $$, version => $BOOT_VERSION });
             return;
         }
 

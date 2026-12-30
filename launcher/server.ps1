@@ -227,26 +227,111 @@ if ($UninstallApp) {
     exit 0
 }
 
+function Get-PanelVersion {
+    try { return [IO.File]::ReadAllText((Join-Path $Root 'VERSION')).Trim() } catch { return '' }
+}
+
+function Test-PanelUpdating {
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path -LiteralPath (Join-Path $Root '.update'))) { return $false }
+    if (Test-Path -LiteralPath (Join-Path $Root '.update\pending')) { return $true }
+    # 助手还原后会先清除 pending，再启动原版本。此时旧 PID 已经退出。
+    $helper = '\s-File\s+"?' + [regex]::Escape($Root) + '\\(?:\.update\\restart|windows\\self-update)\.ps1"?\s+-Action\s+(?:apply|restart|rollback)\b'
+    foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' AND (CommandLine LIKE '%restart.ps1%' OR CommandLine LIKE '%self-update.ps1%')")) {
+        if ($proc.CommandLine -match $helper) { return $true }
+    }
+    return $false
+}
+
+function Test-OldPanelBusy([int]$ServiceId, [int]$ServicePort) {
+    $ErrorActionPreference = 'Stop'
+    try {
+        if (Test-PanelUpdating) { return $true }
+        # 早期版本没有任务 .pid，且任务进程可独立运行。用旧服务自己的接口确认未完成的日志。
+        foreach ($log in (Get-ChildItem -LiteralPath $TaskDir -Filter '*.log' -File -Force)) {
+            $id = $log.BaseName
+            if (Test-Path -LiteralPath (Join-Path $TaskDir "$id.exit") -PathType Leaf) { continue }
+            if ($id -notmatch '^[a-zA-Z0-9_]+$') { return $true }
+            $token = [IO.File]::ReadAllText((Join-Path $Root '.launcher-token')).Trim()
+            $task = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 -MaximumRedirection 0 -Headers @{ 'X-GoldCage-Token' = $token } -Uri "http://127.0.0.1:$ServicePort/api/task?id=$id"
+            if ($task.ok -isnot [bool] -or -not $task.ok -or $task.running -isnot [bool] -or $task.running) { return $true }
+        }
+        # 隐藏控制台本身的 conhost 不执行面板任务。
+        return [bool](Get-CimInstance Win32_Process -Filter "ParentProcessId = $ServiceId AND Name <> 'conhost.exe'")
+    } catch { return $true }
+}
+
+function Test-LocalPanelProcess([int]$ServiceId) {
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId = $ServiceId" -ErrorAction SilentlyContinue
+    $pattern = '^(?:"[^"]+"|\S+)(?:\s+-(?:NoProfile|NonInteractive|ExecutionPolicy\s+Bypass|WindowStyle\s+Hidden))*\s+-File\s+"?' +
+        [regex]::Escape($PSCommandPath) + '"?\s+-Daemon(?:\s+-NoBrowser)?(?:\s+-ListenPort\s+\d+)?\s*$'
+    return $info.Name -eq 'powershell.exe' -and $info.CommandLine -match $pattern
+}
+
+function Stop-OutdatedPanel([int]$ServiceId, [int]$ServicePort) {
+    $ErrorActionPreference = 'Stop'
+    $old = $null
+    try {
+        $old = [Diagnostics.Process]::GetProcessById($ServiceId)
+        [void]$old.Handle   # 后续只操作这个进程句柄，避免 PID 被复用
+        if (-not (Test-LocalPanelProcess $ServiceId)) { return $false }
+        foreach ($attempt in 1,2) {
+            if (Test-OldPanelBusy $ServiceId $ServicePort) {
+                Write-Host '请在任务结束后再打开一次启动器，新版就会生效。'
+                return $false
+            }
+            $check = Invoke-RestMethod -UseBasicParsing -TimeoutSec 1 -MaximumRedirection 0 -Uri "http://127.0.0.1:$ServicePort/api/ping"
+            if (-not $check.ok -or [string]$check.pid -ne [string]$ServiceId) { return $false }
+            if ([IO.File]::ReadAllText($StateFile).Trim() -ne "${ServiceId}:$ServicePort") { return $false }
+            if ($attempt -eq 1) {
+                [void]$old.CloseMainWindow()
+                if ($old.WaitForExit(750)) { return $true }
+            } else {
+                # 隐藏的 PowerShell 通常没有主窗口，重新确认空闲后才结束它。
+                $old.Kill()
+                return $old.WaitForExit(2000)
+            }
+        }
+    } catch { return $false }
+    finally { if ($null -ne $old) { $old.Dispose() } }
+}
+
 if (-not $Daemon) {
     $appOk = Install-WindowsGoldCageApp
-    if (Test-Path -LiteralPath $StateFile) {
-        $st = (Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8).Trim()
-        if ($st -match '^(\d+):(\d+)$') {
-            $oldPort = [int]$Matches[2]
-            try {
-                $ping = Invoke-RestMethod -UseBasicParsing -TimeoutSec 1 -Uri "http://127.0.0.1:$oldPort/api/ping"
-                if ($ping.ok) {
-                    if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$oldPort" -IsolatedApp }
-                    Write-Host "✓ GoldCage 启动器已在运行：http://127.0.0.1:$oldPort" -ForegroundColor Green
-                    exit 0
-                }
-            } catch { }
+    for ($i = 0; $i -lt 60; $i++) {
+        $st = ''
+        if (Test-Path -LiteralPath $StateFile) {
+            try { $st = [IO.File]::ReadAllText($StateFile).Trim() } catch { }
         }
-        Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
+        if ($st -match '^([1-9][0-9]{0,9}):([1-9][0-9]{0,4})$' -and [long]$Matches[1] -le [int]::MaxValue -and [int]$Matches[2] -le 65535) {
+            $oldId = [int]$Matches[1]
+            $oldPort = [int]$Matches[2]
+            $ping = $null
+            try {
+                $ping = Invoke-RestMethod -UseBasicParsing -TimeoutSec 1 -MaximumRedirection 0 -Uri "http://127.0.0.1:$oldPort/api/ping"
+            } catch { }
+            if ($ping.ok) {
+                $installed = Get-PanelVersion
+                if ($installed -and $ping.version -cne $installed -and [string]$ping.pid -eq [string]$oldId -and
+                    (Stop-OutdatedPanel $oldId $oldPort)) {
+                    $ListenPort = $oldPort
+                    continue
+                }
+                if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$oldPort" -IsolatedApp }
+                Write-Host "✓ GoldCage 启动器已在运行：http://127.0.0.1:$oldPort" -ForegroundColor Green
+                exit 0
+            }
+            # 服务忙时可能不回应 ping，但重启电脑后旧进程号也可能已被其他程序占用。
+            if (Test-LocalPanelProcess $oldId) { Start-Sleep -Milliseconds 200; continue }
+        }
+        if (Test-PanelUpdating) { Start-Sleep -Milliseconds 800; continue }
+        if ((Test-Path -LiteralPath $StateFile) -and [IO.File]::ReadAllText($StateFile).Trim() -ne $st) { continue }
+        break
     }
 
     $daemonProc = $null; $why = ''
     try {
+        if ($i -ge 60) { throw '启动器仍在忙，请稍后再试' }
         $daemonProc = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru -ErrorAction Stop -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Daemon', '-ListenPort', "$ListenPort"
         )
@@ -256,7 +341,7 @@ if (-not $Daemon) {
     for ($i = 0; $i -lt 110 -and $daemonProc; $i++) {
         if (Test-Path -LiteralPath $StateFile) {
             $st = (Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8).Trim()
-            if ($st -match '^(\d+):(\d+)$') {
+            if ($st -match '^(\d+):(\d+)$' -and $Matches[1] -eq [string]$daemonProc.Id) {
                 $prt = [int]$Matches[2]
                 try {
                     $ping = Invoke-RestMethod -UseBasicParsing -TimeoutSec 1 -Uri "http://127.0.0.1:$prt/api/ping"
@@ -283,6 +368,7 @@ if (-not $Daemon) {
 }
 
 # ================= Daemon 模式：127.0.0.1 本地安全 HTTP/JSON 服务 =================
+$LauncherVersion = Get-PanelVersion   # 只读一次，手动覆盖文件后仍报告启动时的版本
 . (Join-Path $Root 'windows\self-update.ps1')
 $TokenFile = Join-Path $Root '.launcher-token'
 $BootToken = ''
@@ -1318,7 +1404,7 @@ while ($true) {
         $bodyText = if ($clen -gt 0) { [Text.Encoding]::UTF8.GetString($finalBytes, $headerEnd, [Math]::Min($clen, $finalBytes.Length - $headerEnd)) } else { '' }
 
         if ($method -eq 'GET' -and $path -eq '/api/ping') {
-            Send-JsonResponse $stream '200 OK' @{ ok = $true; pid = $PID }
+            Send-JsonResponse $stream '200 OK' @{ ok = $true; pid = $PID; version = $LauncherVersion }
             $client.Close(); continue
         }
         if ($method -eq 'GET' -and ($path -eq '/' -or $path -eq '/index.html')) {
@@ -1873,8 +1959,9 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                             try {
                                 foreach ($name in $defs.Keys) { Set-Item -LiteralPath "function:$name" -Value ([scriptblock]::Create($defs[$name])) -ErrorAction Stop }
                                 try {
-                                    try { & $file -WindowPort $prt -ErrorAction Stop }
-                                    catch { Open-AppWindow "http://127.0.0.1:$prt" '1440,900' }
+                                    # 主线程在等网络请求，开窗所需的消息循环放到独立进程。
+                                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $file -WindowPort $prt *> $null
+                                    if ($LASTEXITCODE -ne 0) { throw "开窗进程退出码为 $LASTEXITCODE" }
                                     $reply = @{ ok = $true; launched = $true }
                                 } catch {
                                     $reply = @{ ok = $false; error = "打开桌面窗口失败：$($_.Exception.Message)" }
@@ -1883,7 +1970,7 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                             } finally { $client.Close() }
                         }.ToString())
                         $defs = @{}
-                        foreach ($name in @('Open-AppWindow', 'Send-HttpResponse', 'Send-JsonResponse')) { $defs[$name] = (Get-Command $name).Definition }
+                        foreach ($name in @('Send-HttpResponse', 'Send-JsonResponse')) { $defs[$name] = (Get-Command $name).Definition }
                         foreach ($arg in @($client, $stream, $GoldCagePs1, $prt, $defs)) { [void]$worker.AddArgument($arg) }
                         try { $async = $worker.BeginInvoke() } catch { $worker.Dispose(); throw }
                         $Pickers += @{ Worker = $worker; Async = $async }
