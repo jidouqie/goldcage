@@ -1515,17 +1515,15 @@ sub handle_action {
                      . ($t->{is_ext} ? "install_goldcage_app() { :; }; " : '')
                      . "ensure_docker; " . $stop
                      . "if [ " . shell_quote($inst) . " = default ] && [ ! -f proxy/sing-box.json ]; then sync_outlet_from_env; fi; "
-                     # 开窗口和程序坞图标统一用启动器自带的函数，旧环境自己的脚本会重复开窗
+                     # 统一用启动器自带的函数开窗，避免旧环境的脚本重复开窗
                      . "open_desktop() { GC_PORT=\$1; }; GC_PORT=''; "
                      . "start_instance " . shell_quote($inst) . "; "
-                     . "if [ -n \"\$GC_PORT\" ]; then cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; open_desktop \"\$GC_PORT\"; "
-                     . "show_desktop_app " . shell_quote($t->{id}) . " " . shell_quote($t->{display_name} // $inst) . "; fi";
+                     . "if [ -n \"\$GC_PORT\" ]; then cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; open_desktop \"\$GC_PORT\"; fi";
         return task_response($task_cmd);
     }
 
     if ($act eq 'stop') {
         my ($rc, $out) = run_bash_capture("cd " . shell_quote($wdir) . " && . mac/lib-instance.sh && instance_use " . shell_quote($inst) . " && PROJECT=" . shell_quote($proj) . " && dc stop");
-        run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && remove_desktop_app " . shell_quote($t->{id}) . " keep") if $rc == 0;
         return $rc == 0 ? { ok => JSON::PP::true } : { ok => JSON::PP::false, error => $out };
     }
 
@@ -1585,20 +1583,15 @@ sub handle_action {
     }
 
     # 用独立应用窗口打开桌面（无标签栏和地址栏）；网页自己弹出的窗口总会带一条地址栏。出口核验由前端先调 open 完成
-    if ($act eq 'open-window' || $act eq 'focus-window') {
+    if ($act eq 'open-window') {
         my $cmd = "cd " . shell_quote($wdir) . " && . mac/lib-instance.sh && instance_use " . shell_quote($inst) . " && "
                 . "port=\$(get_env DESKTOP_PORT) && printf 'PORT|%s\\n' \"\${port:-$dprt}\"";
         my ($rc, $out) = run_bash_capture($cmd);
         my $prt = ($out =~ /^PORT\|(\d+)/m) ? $1 : $dprt;
-        my $url = "http://127.0.0.1:$prt";
         if (!port_answers($prt)) {
             return { ok => JSON::PP::false, error => '桌面没有在运行，请先启动' };
         }
-        if ($act eq 'focus-window') {
-            my ($frc) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && focus_chrome_window $url");
-            return { ok => JSON::PP::true, launched => $frc == 0 ? JSON::PP::true : JSON::PP::false };
-        }
-        ($rc, $out) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && NO_BROWSER=0 open_desktop $prt && show_desktop_app " . shell_quote($t->{id}) . " " . shell_quote($t->{display_name} // $inst));
+        ($rc, $out) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && NO_BROWSER=0 open_desktop $prt");
         return { ok => JSON::PP::false, error => "打开桌面窗口失败：$out" } if $rc != 0;
         return { ok => JSON::PP::true, launched => JSON::PP::true };
     }
@@ -1638,7 +1631,6 @@ sub handle_action {
                       . "if [ -n \"\$key\" ]; then cp .env.example .env; chmod 600 .env; set_env LICENSE_KEY \"\$key\"; fi"
                     : "rm -rf " . shell_quote("$wdir/instances/$inst"));
         my ($rc, $out) = run_bash_capture($del);
-        run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && remove_desktop_app " . shell_quote($t->{id})) if $rc == 0;
         return $rc == 0 ? { ok => JSON::PP::true } : { ok => JSON::PP::false, error => $out };
     }
 

@@ -37,21 +37,17 @@ start_or_reuse_launcher() {
 }
 
 open_or_reload_launcher_window() {
-  local url="$1"
-  if [ -d "/Applications/Google Chrome.app" ]; then
-    # 若屏幕上已有打开的启动器窗口，直接刷新并前置该窗口（避免停留在旧缓存页面）；否则新开独立 App 窗口
-    if ! focus_chrome_window "$url" reload; then
-      open -na "Google Chrome" --args "--app=${url}" "--window-size=1160,800"
+  local url="$1" browser
+  if browser="$(chrome_browser)"; then
+    if ! focus_chrome_window "$url" reload "$browser"; then
+      open -na "$browser" --args "--app=${url}" "--window-size=1160,800"
     fi
-  elif [ -d "/Applications/Microsoft Edge.app" ]; then
-    open -na "Microsoft Edge" --args "--app=${url}" "--window-size=1160,800"
-  elif [ -d "/Applications/Chromium.app" ]; then
-    open -na "Chromium" --args "--app=${url}" "--window-size=1160,800"
   else
     open "${url}"
   fi
 }
 
+cleanup_legacy_desktop_apps </dev/null >/dev/null 2>&1 &
 start_or_reuse_launcher
 install_goldcage_app
 
