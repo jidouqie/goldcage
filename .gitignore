@@ -7,7 +7,10 @@ compose.ports.yaml
 .launcher-state
 .launcher-token
 .launcher-tasks/
+.launcher-app-profile/
 .launcher-wsl
+.launcher-image-stale
+.update/
 launcher/goldcage.ico
 launcher/GoldCageApp.vbs
 proxy/sing-box.json

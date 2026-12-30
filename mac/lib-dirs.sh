@@ -146,8 +146,23 @@ setup_dirs() {
   local force="${1:-}" hr_cur warn_data="yes" d def_skills def_code
   if [ "${AUTO_DEPLOY:-0}" = "1" ]; then
     [ -n "$(get_env DATA_DIR)" ] || set_env DATA_DIR ""
-    if [ "${AUTO_ISOLATION:-0}" = "1" ] || [ "$(get_env HOSTRUN_ENABLED)" = "0" ]; then
+    if [ "${AUTO_ISOLATION:-0}" = "1" ]; then
       set_env HOSTRUN_ENABLED 0
+      set_env SKILLS_DIR ""
+      set_env DESKTOP_DIR ""
+      set_env DOWNLOADS_DIR ""
+      set_env CODE_DIR ""
+      echo "  ✓ 自动配置：纯隔离模式（HOSTRUN_ENABLED=0）"
+      return 0
+    fi
+    # 启动器面板已显式保存过映射目录（BOX_DIRS_SET=1）时，严格按面板选择挂载（即使关闭了 SSH hostrun 也允许单独映射文件夹）
+    if [ "$(get_env BOX_DIRS_SET)" = 1 ]; then
+      for d in "$(get_env SKILLS_DIR)" "$(get_env DESKTOP_DIR)" "$(get_env DOWNLOADS_DIR)" "$(get_env CODE_DIR)"; do
+        [ -n "$d" ] && mkdir -p "$d" 2>/dev/null || true
+      done
+      return 0
+    fi
+    if [ "$(get_env HOSTRUN_ENABLED)" = "0" ]; then
       set_env SKILLS_DIR ""
       set_env DESKTOP_DIR ""
       set_env DOWNLOADS_DIR ""
@@ -155,8 +170,6 @@ setup_dirs() {
       echo "  ✓ 自动配置：纯隔离模式（HOSTRUN_ENABLED=0）"
     else
       set_env HOSTRUN_ENABLED 1
-      # 启动器里留空的目录表示不共享，不能再填回默认路径
-      [ "$(get_env BOX_DIRS_SET)" = 1 ] && return 0
       def_skills="$(get_env SKILLS_DIR)"; def_skills="${def_skills:-$HOME/.agents/skills}"
       mkdir -p "$def_skills" 2>/dev/null || true
       set_env SKILLS_DIR "$def_skills"

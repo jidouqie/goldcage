@@ -99,6 +99,7 @@ svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; s
 .plain:hover:enabled:not([aria-disabled=true]) { color: var(--text); background: transparent; }
 .plain.square:hover:enabled { background: var(--fill); }
 .muted { color: var(--muted); }
+.accent { color: var(--accent); font-weight: 600; }
 .good { color: var(--green); }
 .warn { color: var(--orange); }
 .danger { color: var(--red); }
@@ -109,6 +110,7 @@ svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; s
 .between { justify-content: space-between; }
 .stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .surface { background: var(--grain) var(--card); border-radius: 18px; box-shadow: var(--shadow); }
 
 /* 顶栏与列表工具 */
@@ -142,6 +144,11 @@ svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; s
 main { padding-block: 28px calc(40px + var(--task-space)); }
 .notice { padding: 16px 24px; margin-bottom: 16px; font-size: 13px; gap: 12px; }
 .notice button { flex: none; }
+.notice.slim { padding: 10px 20px; flex-wrap: wrap; gap: 8px 16px; }
+.notice.slim button { min-height: 32px; padding: 0 14px; }
+.notice.slim .plain { padding: 0 8px; }
+.notice-copy { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; flex: 1 1 200px; min-width: 0; }
+.notice-actions { margin-left: auto; flex: none; }
 #history { margin-block: 28px 0; }
 .volume { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--line); }
 .section-head { margin-bottom: 16px; flex-wrap: wrap; gap: 12px; }
@@ -170,6 +177,8 @@ footer { text-align: center; margin-top: 28px; }
 .socials { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
 .about-ad:empty, #ad:empty { display: none; }
 dialog .promo { margin-top: 0; padding: 16px; background: var(--bg); box-shadow: none; }
+.about-version { flex-wrap: wrap; }
+#rebuildChoices { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; }
 
 /* 环境卡片 */
 .env {
@@ -190,6 +199,19 @@ dialog .promo { margin-top: 0; padding: 16px; background: var(--bg); box-shadow:
 .disclosure[aria-expanded=true] svg { transform: rotate(180deg); }
 .outlet { margin-top: 8px; flex-wrap: wrap; gap: 4px 8px; }
 .pending { margin-top: 6px; }
+.folders-bar { margin-top: 6px; flex-wrap: wrap; gap: 4px 8px; font-size: 13px; }
+.folders-bar .plain { min-height: 24px; padding: 0 8px; color: var(--accent); font-size: 13px; }
+.dir-input { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.dir-input button { min-height: 36px; padding: 0 12px; flex: none; }
+.dir-head { margin-bottom: 6px; gap: 8px; flex-wrap: wrap; }
+.dir-head legend { margin-bottom: 0; }
+.dir-tools { gap: 4px; }
+.dir-tools button { min-height: 26px; padding: 0 10px; font-size: 12px; }
+.dir-link { min-height: 22px; padding: 0; color: var(--text); justify-content: flex-start; text-align: left; max-width: 100%; }
+.dir-link:hover { color: var(--accent); text-decoration: underline; }
+.field-head { gap: 8px; flex-wrap: wrap; }
+.link-act { min-height: 24px; padding: 0 6px; font-size: 12px; color: var(--accent); font-weight: 500; }
+.link-act:hover:enabled:not([aria-disabled=true]) { color: var(--accent-hover); text-decoration: underline; }
 .outlet > * { max-width: 100%; }
 .outlet-label { font-size: 13px; gap: 4px; margin-right: 4px; }
 .ip { min-height: 24px; gap: 4px; color: var(--text); }
@@ -272,6 +294,7 @@ legend { padding: 0; margin-bottom: 8px; }
   border: 1px solid var(--line);
 }
 .choice:has(:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.choice > span { min-width: 0; }
 .choice input { flex: none; margin: 4px 0 0; }
 .choice .small { display: block; margin-top: 4px; }
 #nodes { max-height: 220px; overflow-y: auto; overscroll-behavior: contain; }
@@ -340,6 +363,8 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 12
   .tools [data-act=about] { padding: 0 10px; gap: 0; }  /* 窄屏放不下，页脚和「关于我们」里仍有 GitHub 链接 */
   .promo { padding: 16px; gap: 12px; }
   .promo img { width: 64px; height: 48px; }
+  .notice { padding: 12px 16px; }
+  .notice.slim { padding: 10px 16px; }
   .hero { min-height: 136px; padding: 0 0 0 20px; gap: 0; margin-bottom: 20px; }
   .hero-copy { padding-block: 16px; }
   #headline { font-size: 20px; }
@@ -391,6 +416,7 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 12
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 15 12-12 5 5L9 20l-6 1zM13 6l5 5"/></symbol>
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15m-9 4v7m4-7v7"/></symbol>
 </svg>
 
@@ -426,6 +452,21 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 12
     <button class="primary" id="startDocker" data-act="start-docker" hidden>启动 Docker</button>
     <button class="primary" id="installWsl" data-act="install-wsl" hidden>安装 WSL 2</button>
     <button data-act="refresh">重新检测</button>
+  </div>
+  <div id="updateNotice" class="surface notice slim row between" role="status" hidden>
+    <div class="notice-copy">
+      <span id="updateText"></span>
+      <a id="updateLink" target="_blank" rel="noopener" hidden>查看更新内容</a>
+      <span id="updateBlocked" class="warn" hidden></span>
+    </div>
+    <div class="row notice-actions">
+      <button type="button" class="primary" id="updateBtn" data-act="update" data-id="notice">更新</button>
+      <button type="button" class="plain small" id="snoozeBtn" data-act="snooze-update" data-id="notice">稍后</button>
+    </div>
+  </div>
+  <div id="imageNotice" class="surface notice slim row between" role="status" hidden>
+    <span>桌面镜像有更新，重建后生效</span>
+    <button type="button" class="notice-actions" id="rebuildBtn" data-act="rebuild-image" data-id="notice" hidden>重建镜像</button>
   </div>
   <div class="row between section-head">
     <div class="row">
@@ -516,11 +557,25 @@ function adCard(ad = AD) {
   </section>`;
 }
 
+function syncAboutVersion() {
+  const ver = $("aboutVersion");
+  if (!ver) return;
+  ver.textContent = updateInfo?.current ? `版本 ${updateInfo.current}`
+    : !updateSupported ? "版本未知" : "版本读取中…";
+}
+
 function aboutDialog(trigger) {
-  modal(trigger, {
+  const dialog = modal(trigger, {
     title: "关于我们",
     cancel: "关闭",
     body: `
+      <section class="surface promo about-version" aria-label="版本信息">
+        <div>
+          <h2 id="aboutVersion"></h2>
+          <p id="aboutUpdateStatus" class="muted" role="status" hidden></p>
+        </div>
+        <button type="button" class="waitable" id="aboutCheckUpdate">检查更新</button>
+      </section>
       <p>我是吉豆茄，程序员出身，2018 年开始做一人公司，平时在抖音和 B 站讲一人公司和 AI。</p>
       <p>GoldCage 金丝笼是我做的免费、源码公开的 Claude 隔离桌面方案。</p>
       <div>
@@ -539,6 +594,46 @@ function aboutDialog(trigger) {
       </section>
       <div class="about-ad">${adCard()}</div>`
   });
+  syncAboutVersion();
+  const checkBtn = $("aboutCheckUpdate");
+  const statusEl = $("aboutUpdateStatus");
+  checkBtn.disabled = restarting;
+  checkBtn.onclick = async () => {
+    if (checkBtn.disabled || restarting) return;
+    checkBtn.disabled = true;
+    checkBtn.textContent = "正在检查…";
+    checkBtn.setAttribute("aria-busy", "true");
+    statusEl.className = "muted";
+    statusEl.textContent = "正在检查更新…";
+    statusEl.hidden = false;
+    try {
+      const data = await checkUpdate({ force: true });
+      if (!dialog.open || !data) return;
+      if (data.error) {
+        statusEl.className = "danger";
+        statusEl.textContent = data.error;
+      } else if (data.checking) {
+        statusEl.className = "danger";
+        statusEl.textContent = "检查更新超时，请稍后重试";
+      } else if (data.available) {
+        statusEl.className = "accent";
+        statusEl.textContent = data.latest ? `有新版本 ${data.latest}` : "有新版本";
+      } else {
+        statusEl.className = "good";
+        statusEl.textContent = "已是最新版本";
+      }
+    } catch (err) {
+      if (!dialog.open || reloading || restarting) return;
+      statusEl.className = "danger";
+      statusEl.textContent = err.status === 404 ? "当前启动器不支持在线检查更新" : cleanLog(err.message);
+    } finally {
+      if (dialog.open) {
+        checkBtn.disabled = restarting;
+        checkBtn.textContent = "检查更新";
+        checkBtn.removeAttribute("aria-busy");
+      }
+    }
+  };
 }
 
 const keyOf = item => item.id || item.name;
@@ -567,6 +662,7 @@ function cleanLog(text) {
 // API：所有请求共用会话令牌和在途计数。
 let pending = 0;
 let reloading = false;
+let restarting = false;
 class ServiceDisconnected extends Error {}
 
 async function api(path, body) {
@@ -598,6 +694,7 @@ async function api(path, body) {
     if (!response.ok || !data?.ok) {
       const message = data?.error || "启动器未能完成请求，请重试。";
       const err = new Error(data?.reachable === false ? "出口未连通，" + message : message);
+      err.status = response.status;
       err.errors = data?.errors;
       err.response = data;
       throw err;
@@ -647,7 +744,19 @@ const expanded = new Set();
 const busy = new Map();
 
 function defaultPort() {
+  if (state?.detected_port) return String(state.detected_port);
   return state?.project_prefix === "goldcage-author" ? "3066" : "7890";
+}
+
+const DIR_META = [
+  ["code_dir",      "代码",     "/workspace/code"],
+  ["desktop_dir",   "桌面",     "/workspace/Desktop"],
+  ["downloads_dir", "下载",     "/workspace/Downloads"],
+  ["skills_dir",    "Skill 库", "/skills"]
+];
+
+function defaultDirs() {
+  return state?.default_dirs || { code_dir: "", desktop_dir: "", downloads_dir: "", skills_dir: "" };
 }
 
 function sameFlat(a, b) {
@@ -727,7 +836,7 @@ async function startDocker(button) {
 
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (reloading) return;
+  if (reloading || restarting) return;
   pollTimer = setTimeout(() => {
     if (pending || document.hidden || document.querySelector("dialog[open]")) schedulePoll();
     else loadState();
@@ -735,6 +844,7 @@ function schedulePoll() {
 }
 
 async function loadState(feedback = false) {
+  if (reloading || restarting) return;
   const version = ++stateVersion;
   clearTimeout(pollTimer);
   const buttons = document.querySelectorAll('[data-act="refresh"]');
@@ -744,14 +854,14 @@ async function loadState(feedback = false) {
   }
   try {
     const next = await api("/api/state");
-    if (version !== stateVersion || reloading) return;
+    if (version !== stateVersion || reloading || restarting) return;
     const previous = state;
     state = next;
     $("offline").hidden = true;
     renderState(previous);
     if (feedback) toast("环境状态已刷新");
   } catch (err) {
-    if (version !== stateVersion || reloading) return;
+    if (version !== stateVersion || reloading || restarting) return;
     const disconnected = err instanceof ServiceDisconnected;
     if (disconnected) $("offline").hidden = false;
     if (!state) {
@@ -761,7 +871,7 @@ async function loadState(feedback = false) {
     }
     if (feedback || (state && !disconnected)) toast(err.message, true);
   } finally {
-    if (version === stateVersion) {
+    if (version === stateVersion && !restarting) {
       for (const button of buttons) {
         button.removeAttribute("aria-disabled");
         button.removeAttribute("aria-busy");
@@ -772,10 +882,11 @@ async function loadState(feedback = false) {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !reloading && !pending && !document.querySelector("dialog[open]")) loadState();
+  if (!document.hidden && !reloading && !restarting && !pending && !document.querySelector("dialog[open]")) loadState();
 });
 
 function setBusy(id, message) {
+  if (!id) return;
   if (message) busy.set(id, message);
   else busy.delete(id);
   const group = findControl(id, "more")?.parentElement;
@@ -838,6 +949,7 @@ function renderState(previous) {
       previous.docker.running !== docker.running || previous.docker.installed !== docker.installed || previous.project_prefix !== state.project_prefix) {
     renderList();
   }
+  renderUpdateNotices();
 }
 
 function matches(item, query) {
@@ -896,9 +1008,17 @@ function outlet(item) {
   const ip = esc(item.locked_ip);
   const location = esc(locationText(item.city, item.country));
   const label = esc(item.outlet_label);
-  let method = `本机端口 <span class="mono">${esc(item.proxy_port || defaultPort())}</span>`;
-  if (item.proxy_mode === "node") method = `独立节点 ${esc((item.outlet_proto || "").toUpperCase())}`;
-  if (item.proxy_mode === "custom") method = "自定义 sing-box";
+  const proto = String(item.outlet_proto || "").toUpperCase();
+  const hasWg = !!(item.wg_enabled || proto.includes("+"));
+  let method = `本机端口 <span class="mono">${esc(item.proxy_port || defaultPort())}</span>${hasWg ? " + WG 三层" : ""}`;
+  if (item.proxy_mode === "node") {
+    method = proto.startsWith("WIREGUARD+")
+      ? `独立节点 ${esc(proto.slice(10))} + WG 三层`
+      : proto === "WIREGUARD"
+        ? "WireGuard 三层直连"
+        : `独立节点 ${esc(proto)}`;
+  }
+  if (item.proxy_mode === "custom") method = hasWg ? "自定义 sing-box (WG)" : "自定义 sing-box";
   return `
     <div class="row outlet">
       <span class="row muted outlet-label">${icon("globe")}出口</span>
@@ -917,22 +1037,45 @@ function outlet(item) {
     </div>`;
 }
 
+function foldersBar(item) {
+  const s = item.settings;
+  if (!s || item.is_external) return "";
+  const active = DIR_META.filter(([key]) => s[key]).map(([, label]) => label);
+  const summary = active.length ? `已映射：${active.join(" · ")}` : "未映射本机文件夹（纯隔离存储）";
+  return `
+    <div class="row folders-bar">
+      <span class="row muted outlet-label">${icon("folder")}文件夹</span>
+      <span class="${active.length ? "" : "muted"}">${esc(summary)}</span>
+      <button type="button" class="plain" data-id="${esc(keyOf(item))}" data-act="folders">管理</button>
+    </div>`;
+}
+
 function details(item) {
   const auto = value => value === "auto" ? "自动" : value;
+  const s = item.settings || {};
   const fields = [
     ["标识", item.name],
     ["桌面地址", item.url || (item.desktop_port && `127.0.0.1:${item.desktop_port}`), true],
-    ["出口端点", item.outlet_endpoint || item.proxy_node_url_masked, true],
+    ["出口端点", item.outlet_endpoint || item.proxy_wg_url_masked || item.proxy_node_url_masked, true],
     ["时区", auto(item.timezone)],
     ["语言", auto(item.lang)],
     ["主机名", item.hostname],
     ["硬件型号", item.hardware_model],
     ["数据卷", item.data_volume, true],
-    ["宿主机互通", item.hostrun_enabled ? "已开启" : "纯隔离"]
+    ["宿主机互通", (s.hostrun_enabled ?? item.hostrun_enabled) ? "已开启（SSH 算力互通）" : "已关闭（仅容器内运行）"]
   ];
   if (item.scale) fields.push(["缩放", item.scale]);
-  return fields.map(([name, value, mono]) => `
-    <div><dt>${name}</dt><dd${mono ? ' class="mono"' : ""}>${esc(value || "—")}</dd></div>`).join("");
+  const rows = fields.map(([name, value, mono]) => `
+    <div><dt>${name}</dt><dd${mono ? ' class="mono"' : ""}>${esc(value || "—")}</dd></div>`);
+  for (const [key, label, mount] of DIR_META) {
+    const hostPath = s[key];
+    if (!hostPath) continue;
+    rows.push(`<div><dt>${esc(label)}映射</dt><dd>
+      <button type="button" class="plain mono truncate dir-link" data-act="open-dir" data-path="${esc(hostPath)}"
+        title="点击在本机打开 ${esc(hostPath)}（桌面内路径 ${mount}）">${esc(hostPath)}</button>
+    </dd></div>`);
+  }
+  return rows.join("");
 }
 
 function primaryLabel(act) {
@@ -965,6 +1108,7 @@ function renderCard(item, index) {
             aria-controls="details-${index}">详情${icon("down")}</button>
         </div>
         ${outlet(item)}
+        ${foldersBar(item)}
         ${item.settings_pending ? `<p class="small warn pending">${live ? "新设置将在重启后生效" : "新设置将在启动后生效"}</p>` : ""}
       </div>
       <div class="actions">
@@ -975,8 +1119,9 @@ function renderCard(item, index) {
         <button class="square" ${attrs} data-act="more" aria-label="更多" title="更多" aria-haspopup="menu"
           aria-expanded="false" aria-controls="menu-${index}">${icon("more")}</button>
         <div role="menu" class="menu" id="menu-${index}" aria-label="更多操作" hidden>
-          ${live ? entry("open-here", "desktop", "在当前窗口打开") + entry("edit-outlet", "switch", "更换出口") : ""}
+          ${live ? (!window.__GC_NATIVE_APP__ ? entry("open-here", "desktop", "在当前窗口打开") : "") + entry("edit-outlet", "switch", "更换出口") : ""}
           ${entry("rename", "edit", "改名")}
+          ${!item.is_external && item.settings ? entry("folders", "folder", "映射文件夹") : ""}
           ${live ? entry("box-check", "shield", "防漏自检") : ""}
           ${item.settings || (item.is_external && ("settings" in item || "settings_pending" in item || state.instances.some(row => row.settings)))
             ? entry("settings", "desktop", "环境设置") : ""}
@@ -1367,26 +1512,127 @@ function settingsRules(maxMem) {
   ];
 }
 
+function dirField(id, label, mount, value) {
+  return `
+    <div class="field">
+      <label for="${id}">${esc(label)} <span class="small muted mono">→ ${esc(mount)}</span></label>
+      <div class="dir-input">
+        <input id="${id}" value="${esc(value)}" class="mono" spellcheck="false" placeholder="不映射（使用隔离空目录）">
+        <button type="button" data-pick-for="${id}" data-pick-label="${esc(label)}">选择…</button>
+      </div>
+      <span id="${id}-error" class="field-error" hidden></span>
+    </div>`;
+}
+
+function sharedDirsSection(prefix, values) {
+  return `
+    <fieldset id="${prefix}DirsFieldset">
+      <div class="row between dir-head">
+        <legend>Docker 映射文件夹</legend>
+        <div class="row dir-tools">
+          <button type="button" class="plain" data-dirs-fill="${prefix}">填入默认路径</button>
+          <button type="button" class="plain" data-dirs-clear="${prefix}">全部清空</button>
+        </div>
+      </div>
+      <div class="stack">
+        <p class="small muted">选择要映射进隔离桌面的本机文件夹（留空表示不映射）；已映射的文件夹会自动出现在隔离桌面的「Shared Folders」快捷方式中。</p>
+        <div class="pair form-row">
+          ${dirField(prefix + "CodeDir", "代码", "/workspace/code", values.code_dir)}
+          ${dirField(prefix + "DesktopDir", "桌面", "/workspace/Desktop", values.desktop_dir)}
+        </div>
+        <div class="pair form-row">
+          ${dirField(prefix + "DownloadsDir", "下载", "/workspace/Downloads", values.downloads_dir)}
+          ${dirField(prefix + "SkillsDir", "Skill 库", "/skills", values.skills_dir)}
+        </div>
+      </div>
+    </fieldset>`;
+}
+
+function readDirInputs(prefix) {
+  return {
+    code_dir: $(prefix + "CodeDir").value.trim(),
+    desktop_dir: $(prefix + "DesktopDir").value.trim(),
+    downloads_dir: $(prefix + "DownloadsDir").value.trim(),
+    skills_dir: $(prefix + "SkillsDir").value.trim()
+  };
+}
+
+function setDirInputs(prefix, values) {
+  const map = [
+    [prefix + "CodeDir", values.code_dir || ""],
+    [prefix + "DesktopDir", values.desktop_dir || ""],
+    [prefix + "DownloadsDir", values.downloads_dir || ""],
+    [prefix + "SkillsDir", values.skills_dir || ""]
+  ];
+  for (const [id, val] of map) {
+    const el = $(id);
+    if (!el) continue;
+    el.value = val;
+    clearInvalid(el);
+  }
+}
+
+function bindDirControls(dialog, prefix) {
+  dialog.addEventListener("click", async event => {
+    const fillBtn = event.target.closest(`[data-dirs-fill="${prefix}"]`);
+    if (fillBtn) {
+      setDirInputs(prefix, defaultDirs());
+      dialog.querySelector(".form-error").hidden = true;
+      return;
+    }
+    const clearBtn = event.target.closest(`[data-dirs-clear="${prefix}"]`);
+    if (clearBtn) {
+      setDirInputs(prefix, {});
+      dialog.querySelector(".form-error").hidden = true;
+      return;
+    }
+    const pickBtn = event.target.closest("[data-pick-for]");
+    if (!pickBtn) return;
+    const input = $(pickBtn.dataset.pickFor);
+    if (!input || !input.id.startsWith(prefix) || pickBtn.disabled) return;
+    const oldText = pickBtn.textContent;
+    pickBtn.disabled = true;
+    pickBtn.textContent = "打开中…";
+    try {
+      const res = await api("/api/pick-folder", { current: input.value.trim(), label: pickBtn.dataset.pickLabel || "" });
+      if (!dialog.open) return;
+      if (!res.cancelled && res.path) {
+        input.value = res.path;
+        clearInvalid(input);
+        dialog.querySelector(".form-error").hidden = true;
+      }
+    } catch (err) {
+      if (dialog.open) fieldError(input, err.message);
+    } finally {
+      if (dialog.open) {
+        pickBtn.disabled = false;
+        pickBtn.textContent = oldText;
+      }
+    }
+  });
+}
+
 function readSettings(item) {
   return {
     instance: keyOf(item),
     mem_gb: Number($("setMem").value.trim()),
     scale: $("setScale").value,
     quality: $("setQuality").value,
+    hostrun_enabled: $("setHostrun").checked,
     desktop_port: Number($("setPort").value.trim()),
     extra_ports: $("setExtraPorts").value.trim(),
-    code_dir: $("setCodeDir").value.trim(),
-    desktop_dir: $("setDesktopDir").value.trim(),
-    downloads_dir: $("setDownloadsDir").value.trim(),
-    skills_dir: $("setSkillsDir").value.trim()
+    ...readDirInputs("set")
   };
 }
 
-function showSettingsError(dialog, err) {
+function showSettingsError(dialog, err, prefix = "set") {
+  const fieldMap = prefix === "new"
+    ? { code_dir: "newCodeDir", desktop_dir: "newDesktopDir", downloads_dir: "newDownloadsDir", skills_dir: "newSkillsDir" }
+    : SETTING_FIELDS;
   let first;
   if (err.errors && typeof err.errors === "object") {
     for (const [key, text] of Object.entries(err.errors)) {
-      const input = $(SETTING_FIELDS[key]);
+      const input = $(fieldMap[key]);
       if (!text || !input || input.disabled) continue;
       fieldError(input, String(text));
       first ||= input;
@@ -1396,7 +1642,7 @@ function showSettingsError(dialog, err) {
   first?.focus();
 }
 
-function settingsDialog(trigger, item) {
+function settingsDialog(trigger, item, focusFolders = false) {
   if (item.is_external) {
     modal(trigger, {
       title: "请到原来的文件夹里修改",
@@ -1410,18 +1656,24 @@ function settingsDialog(trigger, item) {
   if (!item.settings) return;
   const s = item.settings;
   const live = running(item);
-  const hostrun = Boolean(item.hostrun_enabled) && item.hostrun_enabled !== "0";
+  const hostrun = Boolean(s.hostrun_enabled ?? item.hostrun_enabled) && (s.hostrun_enabled ?? item.hostrun_enabled) !== "0";
   const maxMem = Number.isInteger(state.docker?.mem_gb) && state.docker.mem_gb > 0 ? state.docker.mem_gb : 0;
-  const dirAttrs = `class="mono" spellcheck="false" placeholder="不共享"${hostrun ? "" : " disabled"}`;
 
   const dialog = modal(trigger, {
-    title: "环境设置",
+    title: focusFolders ? "映射文件夹与环境设置" : "环境设置",
     wide: true,
     protect: true,
     body: `
       <strong>${esc(titleOf(item))}</strong>
+      ${sharedDirsSection("set", s)}
+      <label class="row host between">
+        <span><strong>宿主机算力互通（SSH）</strong><br>
+          <span class="small muted">开启后容器内 Claude 可通过 hostrun 调用本机编译与硬件转码；关闭则仅保留上方所选文件夹映射。</span>
+        </span>
+        <input type="checkbox" id="setHostrun" role="switch" ${hostrun ? "checked" : ""}>
+      </label>
       ${field("setMem", "内存上限（GB）", s.mem_gb,
-        `type="number" min="4"${maxMem >= 4 ? ` max="${maxMem}"` : ""} step="1" required autofocus`,
+        `type="number" min="4"${maxMem >= 4 ? ` max="${maxMem}"` : ""} step="1" required`,
         maxMem ? `Docker 共 ${maxMem} GB` : "")}
       <div class="pair form-row">
         ${selectField("setScale", "显示缩放", s.scale || "2", [
@@ -1441,27 +1693,20 @@ function settingsDialog(trigger, item) {
           'class="mono" spellcheck="false"',
           "多个用逗号隔开，例如 3777,8080:3000。只有本机能访问")}
       </div>
-      <fieldset ${hostrun ? "" : "disabled"}>
-        <legend>共享文件夹</legend>
-        <div class="stack">
-          <p class="small muted">${hostrun ? "留空表示不共享，填写本机文件夹的完整路径" : "这套环境是隔离模式，不共享文件夹"}</p>
-          <div class="pair form-row">
-            ${field("setCodeDir", "代码", s.code_dir, dirAttrs)}
-            ${field("setDesktopDir", "桌面", s.desktop_dir, dirAttrs)}
-          </div>
-          <div class="pair form-row">
-            ${field("setDownloadsDir", "下载", s.downloads_dir, dirAttrs)}
-            ${field("setSkillsDir", "Skill 库", s.skills_dir, dirAttrs)}
-          </div>
-        </div>
-      </fieldset>
       <p class="${live ? "warn" : "muted"}">${live
-        ? "保存后重启桌面才会生效。重启会中断正在运行的 Claude 任务，登录状态和文件会保留。"
-        : "下次启动时生效。"}</p>`,
+        ? "保存后点击「保存并重启」即可立即生效（重启会中断正在运行的 Claude 任务，登录状态和文件完全保留）。"
+        : "保存后下次启动时自动生效。"}</p>`,
     extra: live ? '<button type="button" class="waitable" id="saveRestart">保存并重启</button>' : "",
     ok: "保存",
     submit: () => save(false)
   });
+
+  bindDirControls(dialog, "set");
+  if (focusFolders) {
+    $("setCodeDir")?.focus();
+  } else {
+    $("setMem")?.focus();
+  }
 
   const submitBtn = dialog.querySelector('[type="submit"]');
   const restartBtn = $("saveRestart");
@@ -1553,7 +1798,9 @@ function deleteDialog(trigger, item) {
 
 // 新建与更换出口共用表单。每次打开独立保存请求序号和有效的检测结果。
 const subscription = /^https?:\/\//i;
-const nodeLink = /^(?:vless|hy2|hysteria2|trojan|vmess|ss|tuic|socks5|https?):\/\/\S+$/i;
+const frontNodeLink = /^(?:vless|hy2|hysteria2|trojan|vmess|ss|tuic|socks5|https?):\/\/\S+$/i;
+const wgUri = /^(?:wireguard|wg):\/\/\S+$/i;
+const isWgConf = value => /\[Interface\]/i.test(value) && /\[Peer\]/i.test(value);
 
 function validPort(value) {
   const match = /^(?:([a-z0-9.-]+):)?(\d{1,5})$/i.exec(value);
@@ -1561,47 +1808,91 @@ function validPort(value) {
   return !match[1] || match[1].split(".").every(label => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label));
 }
 
+function uiOutletMode() {
+  return $("wgMode")?.checked ? "wg" : $("nodeMode")?.checked ? "node" : "port";
+}
+
 function readOutlet() {
+  const uiMode = uiOutletMode();
+  const wgText = $("wgUrl").value.trim();
+  if (uiMode === "wg") {
+    return {
+      ui_mode: "wg",
+      mode: "node",
+      port: $("port").value.trim(),
+      node_url: wgText,
+      sub_node: "",
+      wg_url: ""
+    };
+  }
   const node_url = $("nodeUrl").value.trim();
+  const wg_on = $("wgEnable").checked;
   return {
-    mode: $("nodeMode").checked ? "node" : "port",
+    ui_mode: uiMode,
+    mode: uiMode,
     port: $("port").value.trim(),
     node_url,
-    sub_node: subscription.test(node_url) ? $("subNode").value.trim() : ""
+    sub_node: subscription.test(node_url) ? $("subNode").value.trim() : "",
+    wg_url: wg_on ? wgText : ""
   };
 }
 
-function outletRule(outlet) {
-  if (outlet.mode === "port") {
-    return [$("port"), !validPort(outlet.port) && "请输入 1–65535 的端口号，或主机名:端口，例如 localhost:7890"];
+function outletRules(outlet) {
+  if (outlet.ui_mode === "wg") {
+    return [[$("wgUrl"), !(wgUri.test(outlet.node_url) || isWgConf(outlet.node_url)) &&
+      "请粘贴完整的 WireGuard 配置（含 [Interface] 与 [Peer]）或 wireguard:// 链接，或点右上角免费生成 WARP"]];
   }
-  return [$("nodeUrl"), !nodeLink.test(outlet.node_url) &&
-    "请输入有效链接，支持 vless、hy2、hysteria2、trojan、vmess、ss、tuic、socks5、http 或 https 协议"];
+  const rules = [];
+  if (outlet.ui_mode === "port") {
+    rules.push([$("port"), !validPort(outlet.port) && "请输入 1–65535 的端口号，或主机名:端口，例如 localhost:7890"]);
+  } else {
+    const pastedWg = wgUri.test(outlet.node_url) || isWgConf(outlet.node_url);
+    rules.push([$("nodeUrl"), pastedWg
+      ? "此处用于填写前置节点（如 vless / hy2 / 订阅）；直接使用 WireGuard 请在上方切换为「WireGuard 三层直连」"
+      : !frontNodeLink.test(outlet.node_url) &&
+        "请输入有效的前置节点或订阅链接（vless、hy2、trojan、vmess、ss、tuic、socks5、http/https）"]);
+  }
+  if ($("wgEnable").checked) {
+    rules.push([$("wgUrl"), !(wgUri.test(outlet.wg_url) || isWgConf(outlet.wg_url)) &&
+      "请粘贴完整的海外 WireGuard 配置（含 [Interface] 与 [Peer]）或 wireguard:// 链接"]);
+  }
+  return rules;
 }
 
 function outletFields(item) {
-  const usePort = item && item.proxy_mode !== "node";
+  const detected = state?.detected_port || "";
+  const isDirectWg = Boolean(item && item.proxy_mode === "node" && !item.proxy_wg_url &&
+    (String(item.outlet_proto || "").toLowerCase() === "wireguard" || wgUri.test(item.proxy_node_url || "") || isWgConf(item.proxy_node_url || "")));
+  const initMode = isDirectWg ? "wg" : item ? (item.proxy_mode !== "node" ? "port" : "node") : (detected ? "port" : "node");
+  const hasWgOverlay = Boolean(item?.proxy_wg_url);
+  const initNodeUrl = isDirectWg ? "" : (item?.proxy_node_url || "");
+  const initWgUrl = isDirectWg ? (item?.proxy_node_url || "") : (item?.proxy_wg_url || "");
+  const portHint = !item && detected ? `已自动识别本机运行中的代理端口 ${detected}` : "";
   return `
     ${identityFields(item)}
     ${item?.proxy_mode === "custom" ? '<p class="warn">当前使用自定义 sing-box 配置，保存后会被这里的设置替换</p>' : ""}
     <fieldset>
       <legend>出口方式</legend>
-      <div class="pair form-row">
+      <div class="trio form-row">
         <label class="choice">
-          <input type="radio" name="mode" value="node" id="nodeMode" ${usePort ? "" : "checked"}>
-          <span><strong>独立节点或订阅</strong><span class="small muted">容器直连节点，不依赖本机代理</span></span>
+          <input type="radio" name="mode" value="node" id="nodeMode" ${initMode === "node" ? "checked" : ""}>
+          <span><strong>独立节点或订阅</strong><span class="small muted">直连 VLESS / HY2 等节点或订阅</span></span>
         </label>
         <label class="choice">
-          <input type="radio" name="mode" value="port" ${usePort ? "checked" : ""}>
-          <span><strong>本机代理端口</strong><span class="small muted">使用 Clash、v2rayN 等的混合端口，需开全局模式</span></span>
+          <input type="radio" name="mode" value="port" id="portMode" ${initMode === "port" ? "checked" : ""}>
+          <span><strong>本机代理端口</strong><span class="small muted">${detected && !item ? `已识别端口 ${esc(detected)}，需开全局` : "走 Clash / Karing 等本机端口"}</span></span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="mode" value="wg" id="wgMode" ${initMode === "wg" ? "checked" : ""}>
+          <span><strong>WireGuard 三层直连</strong><span class="small muted">真机已开 TUN 或直连 WG，无延迟差</span></span>
         </label>
       </div>
     </fieldset>
     <div class="stack" id="nodePane" hidden>
       <div class="field">
-        <label for="nodeUrl">节点链接或订阅链接</label>
+        <label for="nodeUrl">前置节点链接或订阅链接</label>
         <textarea class="mono" id="nodeUrl" rows="3" spellcheck="false"
-          placeholder="粘贴节点分享链接或订阅地址">${esc(item?.proxy_node_url)}</textarea>
+          placeholder="粘贴 vless://、hy2://、trojan://、vmess://、ss://、tuic:// 节点分享链接或 https:// 订阅地址">${esc(initNodeUrl)}</textarea>
         <span id="nodeUrl-error" class="field-error" hidden></span>
       </div>
       <div id="subscription" class="stack" hidden>
@@ -1623,17 +1914,36 @@ function outletFields(item) {
       </div>
     </div>
     <div id="portPane" hidden>
-      ${field("port", "混合端口或主机名:端口", item?.proxy_port || defaultPort(), 'class="mono" placeholder="7890 或 192.168.1.10:7890"')}
+      ${field("port", "混合端口或主机名:端口", item?.proxy_port || defaultPort(), 'class="mono" placeholder="7890 或 192.168.1.10:7890"', portHint)}
+    </div>
+    <label class="row host between" id="wgOverlayRow" ${initMode === "wg" ? "hidden" : ""}>
+      <span><strong>叠加 WireGuard 三层落地（消除五层代理延迟差）</strong><br>
+        <span class="small muted">上方节点或端口仅作第一跳前置跳板转发加密 UDP（需支持 UDP），由下方海外 WireGuard 完成第二跳三层 IP 落地。</span>
+      </span>
+      <input type="checkbox" id="wgEnable" role="switch" ${hasWgOverlay ? "checked" : ""}>
+    </label>
+    <div class="stack" id="wgPane" ${(initMode === "wg" || hasWgOverlay) ? "" : "hidden"}>
+      <div class="field">
+        <div class="row between field-head">
+          <label for="wgUrl" id="wgUrlLabel">海外 WireGuard 三层配置（[Interface]/[Peer] 或 wireguard://）</label>
+          <button type="button" class="plain link-act" id="genWarpBtn">免费生成 Cloudflare WARP</button>
+        </div>
+        <textarea class="mono" id="wgUrl" rows="4" spellcheck="false"
+          placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.7.0.2/32&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 海外服务端IP:51820">${esc(initWgUrl)}</textarea>
+        <span id="wgUrl-error" class="field-error" hidden></span>
+        <span class="small muted" id="wgHint"></span>
+      </div>
     </div>
     <div><button class="waitable" type="button" id="precheck">检测出口</button></div>
     <div class="inset stack" id="result" role="status" hidden></div>
     ${!item ? `
       <label class="row host between">
-        <span><strong>宿主机互通</strong><br>
-          <span class="small muted">开启后容器可通过 SSH 使用本机算力和共享目录，关闭则完全隔离。</span>
+        <span><strong>宿主机算力互通（SSH）</strong><br>
+          <span class="small muted">开启后容器可通过 SSH 使用本机编译与转码算力；关闭则切为纯隔离（默认同时清空下方映射文件夹）。</span>
         </span>
         <input type="checkbox" id="hostrun" role="switch" checked>
-      </label>` : running(item) ? '<p class="warn">切换期间网络会短暂中断。</p>' : ""}`;
+      </label>
+      ${sharedDirsSection("new", defaultDirs())}` : running(item) ? '<p class="warn">切换期间网络会短暂中断。</p>' : ""}`;
 }
 
 function renderNodes(nodes, stored) {
@@ -1690,19 +2000,35 @@ function outletDialog(trigger, item = null) {
   const save = dialog.querySelector('[type="submit"]');
   const parse = $("parse");
   const check = $("precheck");
+  const genWarpBtn = $("genWarpBtn");
   const url = $("nodeUrl");
   const subNode = $("subNode");
 
   function syncMode() {
-    $("nodePane").hidden = !$("nodeMode").checked;
-    $("portPane").hidden = $("nodeMode").checked;
-    $("subscription").hidden = !subscription.test(url.value.trim());
+    const m = uiOutletMode();
+    const showWg = m === "wg" || $("wgEnable").checked;
+    $("nodePane").hidden = m !== "node";
+    $("portPane").hidden = m !== "port";
+    $("subscription").hidden = m !== "node" || !subscription.test(url.value.trim());
+    $("wgOverlayRow").hidden = m === "wg";
+    $("wgPane").hidden = !showWg;
+    $("wgUrlLabel").textContent = m === "wg"
+      ? "WireGuard 三层隧道配置（[Interface]/[Peer] 或 wireguard://）"
+      : "第二跳：海外 WireGuard 落地配置（[Interface]/[Peer] 或 wireguard://）";
+    $("wgHint").textContent = m === "wg"
+      ? "适合真机已开 TUN 全局网卡（如 Karing / Clash TUN）或自建 CN2 直连海外 WireGuard。自建 WG 出口 IP 独享（适合多号隔离）；免费 WARP 为共享 IP（适合单号）。"
+      : "第一跳走上方节点或端口出境，第二跳在此完成三层 IP 落地（若本机端口不支持 UDP 转发、但真机已开 TUN 模式，直接切到上方「WireGuard 三层直连」即可）。";
+    if (!showWg) clearInvalid($("wgUrl"));
+    if (m !== "node") clearInvalid(url);
+    if (m !== "port") clearInvalid($("port"));
   }
 
   function waiting(button) {
-    save.disabled = parse.disabled = check.disabled = !!button;
+    const busyNow = !!button;
+    save.disabled = parse.disabled = check.disabled = genWarpBtn.disabled = busyNow;
     parse.textContent = button === parse ? "正在解析…" : "解析节点";
     check.textContent = button === check ? "正在检测…" : "检测出口";
+    genWarpBtn.textContent = button === genWarpBtn ? "正在向 Cloudflare 申请…" : "免费生成 Cloudflare WARP";
   }
 
   function clearResult() {
@@ -1711,10 +2037,19 @@ function outletDialog(trigger, item = null) {
     dialog.querySelector(".form-error").hidden = true;
   }
 
+  if (!item) {
+    bindDirControls(dialog, "new");
+    const hrBox = $("hostrun");
+    if (hrBox) {
+      hrBox.onchange = () => {
+        setDirInputs("new", hrBox.checked ? defaultDirs() : {});
+      };
+    }
+  }
   syncMode();
   dialog.addEventListener("input", event => {
     const input = event.target;
-    if (!input.matches('[name="mode"], [name="node"], #nodeUrl, #subNode, #port')) return;
+    if (!input.matches('[name="mode"], [name="node"], #nodeUrl, #subNode, #port, #wgEnable, #wgUrl')) return;
     ++sequence;
     lastCheck = null;
     clearResult();
@@ -1742,7 +2077,8 @@ function outletDialog(trigger, item = null) {
 
   async function probe(button) {
     const outlet = readOutlet();
-    if (!validate([outletRule(outlet)])) return;
+    const rules = button === parse ? [outletRules(outlet)[0]] : outletRules(outlet);
+    if (!validate(rules)) return;
     clearResult();
     const ticket = ++sequence;
     const current = () => dialog.open && sequence === ticket && !reloading;
@@ -1768,18 +2104,45 @@ function outletDialog(trigger, item = null) {
     }
   }
 
+  async function generateWarp() {
+    const wgInput = $("wgUrl");
+    clearInvalid(wgInput);
+    clearResult();
+    const ticket = ++sequence;
+    const current = () => dialog.open && sequence === ticket && !reloading;
+    waiting(genWarpBtn);
+    try {
+      const outlet = readOutlet();
+      const payload = outlet.ui_mode === "wg"
+        ? {}
+        : { mode: outlet.mode, port: outlet.port, node_url: outlet.node_url, sub_node: outlet.sub_node };
+      const result = await api("/api/generate-warp", payload);
+      if (!current()) return;
+      wgInput.value = result.conf;
+      lastCheck = null;
+      syncMode();
+      toast("已生成免费 Cloudflare WARP 三层配置，可点「检测出口」验证连通性");
+    } catch (err) {
+      if (current()) formError(dialog, "生成 Cloudflare WARP 失败：" + err.message);
+    } finally {
+      if (current()) waiting(null);
+    }
+  }
+
+  genWarpBtn.onclick = generateWarp;
   parse.onclick = () => probe(parse);
   check.onclick = () => probe(check);
 
   async function submit() {
     const outlet = readOutlet();
-    if (!validate([nameRule(item), outletRule(outlet)])) return;
+    if (!validate([nameRule(item), ...outletRules(outlet)])) return;
     const identity = readIdentity();
     const payload = { ...identity, ...outlet };
     if (item) payload.instance = keyOf(item);
     else {
       payload.name = identity.display_name;
       payload.hostrun = $("hostrun").checked;
+      Object.assign(payload, readDirInputs("new"));
     }
 
     async function persist() {
@@ -1787,12 +2150,20 @@ function outletDialog(trigger, item = null) {
       if (result.task_id) {
         watchTask(result.task_id, item ? keyOf(item) : result.name, identity.display_name);
       }
-      await saved(dialog, item ? "已保存出口设置" : "已创建环境，正在启动…");
+      await saved(dialog, item ? "已保存出口设置" : "已创建环境，正在后台启动…");
     }
 
-    function apply() {
-      return commit(dialog, item ? "正在保存…" : "正在创建…", () =>
-        item ? withBusy(item, running(item) ? "正在切换出口…" : "正在保存…", persist) : persist());
+    async function apply() {
+      try {
+        return await commit(dialog, item ? "正在保存…" : "正在创建…", () =>
+          item ? withBusy(item, running(item) ? "正在切换出口…" : "正在保存…", persist) : persist());
+      } catch (err) {
+        if (!item && err.errors) {
+          showSettingsError(dialog, err, "new");
+          return;
+        }
+        throw err;
+      }
     }
 
     // 不支持的地区启动时一定会被拦下，所以不提供「仍然保存」
@@ -1806,7 +2177,7 @@ function outletDialog(trigger, item = null) {
 // 打开桌面与 IP 风险拦截
 async function openDesktop(trigger, item, url, sameWindow, accepted = false) {
   if (!/^https?:\/\//i.test(url)) throw new Error("未收到有效的桌面地址，请刷新状态后重试。");
-  if (sameWindow) {
+  if (sameWindow && !window.__GC_NATIVE_APP__) {
     window.location.href = url;
     return;
   }
@@ -2004,7 +2375,7 @@ function displayTask() {
   if (!task) return;
   panel.classList.toggle("folded", folded);
   $("taskBody").hidden = folded;
-  $("fold").textContent = folded ? "展开" : "收起";
+  $("fold").textContent = folded ? "查看日志" : "收起日志";
   $("fold").setAttribute("aria-expanded", String(!folded));
   $("closeTask").hidden = !task.done;
   $("taskTitle").textContent = $("taskTitle").title = task.title;
@@ -2031,17 +2402,19 @@ function updateChoices() {
   picker.value = activeTask;
 }
 
-function watchTask(id, env, title) {
+function watchTask(id, env, title, options = {}) {
   if (tasks.has(id)) return;
   saveLogPosition();
+  const runningStatus = options.runningStatus || "正在启动…";
   const task = {
-    id, env, title, status: "正在启动…", log: "", done: false, failed: false,
-    failures: 0, follow: true, top: 0
+    id, env, title, status: runningStatus, runningStatus,
+    kind: options.kind || "", onDone: options.onDone, onSuccess: options.onSuccess,
+    log: "", done: false, failed: false, failures: 0, follow: true, top: 0
   };
   tasks.set(id, task);
-  setBusy(env, "正在启动…");
+  setBusy(env, runningStatus);
   activeTask = id;
-  folded = false;
+  folded = true;
   updateChoices();
   displayTask();
   setTimeout(() => pollTask(task), 1000);
@@ -2060,7 +2433,7 @@ function revertedDialog(item, fallbackTitle) {
 }
 
 async function pollTask(task) {
-  if (task.done || reloading) return;
+  if (task.done || reloading || restarting) return;
   const previousStatus = task.status;
   try {
     const result = await api(`/api/task?id=${encodeURIComponent(task.id)}`);
@@ -2069,14 +2442,16 @@ async function pollTask(task) {
     task.blocked = parseBlocked(raw);
     task.reverted = /(?:^|\b)GC_SETTINGS_REVERTED\b/.test(raw);
     task.log = cleanLog(raw);
-    task.status = "正在启动…";
+    const stepLine = task.log.split(/\r?\n/).map(s => s.trim()).filter(s =>
+      s && !/^=+/.test(s) && !/^\[?\+\]?/.test(s) && !/^Container\b/i.test(s) && !/^Network\b/i.test(s)).at(-1);
+    task.status = stepLine && stepLine.length <= 42 ? stepLine : task.runningStatus;
     if (!result.running) {
       task.done = true;
       task.failed = result.exit_code !== 0;
       task.status = !task.failed ? "已完成" : task.blocked ? "已拦截，没有启动" : `失败（退出码 ${result.exit_code}）`;
     }
   } catch (err) {
-    if (reloading) return;
+    if (reloading || restarting) return;
     task.failures++;
     if (task.failures < 5) {
       task.status = `重试中（${task.failures}/5）`;
@@ -2087,7 +2462,7 @@ async function pollTask(task) {
     }
   }
   saveLogPosition();
-  if (task.failed) {
+  if (task.failed && !task.blocked && !task.reverted) {
     activeTask = task.id;
     folded = false;
   }
@@ -2095,7 +2470,13 @@ async function pollTask(task) {
   if (task.id === activeTask) displayTask();
   if (task.done) {
     setBusy(task.env, "");
+    renderUpdateNotices();
+    if (!task.failed && task.onSuccess) {
+      await task.onSuccess(task);
+      return;
+    }
     await loadState();
+    if (task.onDone) await task.onDone(task);
     if (task.reverted) {
       await noOpenDialog();
       const item = state?.instances.find(entry => keyOf(entry) === task.env);
@@ -2133,6 +2514,327 @@ new ResizeObserver(() => {
   document.documentElement.style.setProperty("--task-space", height ? `${height + 16}px` : "0px");
 }).observe($("tasks"));
 
+// 在线更新与桌面镜像重建：所有服务端文本均通过 textContent 写入，不使用 innerHTML。
+const UPDATE_SNOOZE_KEY = "goldcage_update_snooze";
+const UPDATE_TARGET_KEY = "goldcage_update_target";
+const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+let updateInfo = null;
+let updateSupported = true;
+let updateCheckSeq = 0;
+let updatePollTimer = null;
+let updatePeriodicTimer = null;
+let cancelUpdateSleep = null;
+let memorySnooze = null;
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function stopUpdatePoll() {
+  clearTimeout(updatePollTimer);
+  updatePollTimer = null;
+  if (cancelUpdateSleep) {
+    const resolve = cancelUpdateSleep;
+    cancelUpdateSleep = null;
+    resolve();
+  }
+}
+
+function scheduleUpdatePeriodic() {
+  clearTimeout(updatePeriodicTimer);
+  if (reloading || restarting || !updateSupported) return;
+  updatePeriodicTimer = setTimeout(() => {
+    checkUpdate();
+  }, UPDATE_CHECK_INTERVAL);
+}
+
+function isUpdateSnoozed(version) {
+  if (!version) return false;
+  const now = Date.now();
+  if (memorySnooze?.version === version && memorySnooze.until > now) return true;
+  try {
+    const saved = JSON.parse(localStorage.getItem(UPDATE_SNOOZE_KEY) || "null");
+    return Boolean(saved && saved.version === version && Number(saved.until) > now);
+  } catch {
+    return false;
+  }
+}
+
+function snoozeUpdate() {
+  const version = updateInfo?.latest;
+  if (!version) return;
+  const d = new Date(Date.now());
+  const until = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+  memorySnooze = { version, until };
+  try {
+    localStorage.setItem(UPDATE_SNOOZE_KEY, JSON.stringify(memorySnooze));
+  } catch {}
+  const moveFocus = $("updateNotice").contains(document.activeElement);
+  renderUpdateNotices();
+  if (moveFocus) $("envHeading").focus({ preventScroll: true });
+}
+
+function localInstances() {
+  return (state?.instances || []).filter(item => !item.is_external);
+}
+
+function renderUpdateNotices() {
+  const notice = $("updateNotice");
+  const info = updateInfo;
+  const updating = [...tasks.values()].some(task => task.kind === "update" && !task.done);
+  const showUpdate = Boolean(info?.available && info.latest && !isUpdateSnoozed(info.latest));
+  if (showUpdate) {
+    $("updateText").textContent = `有新版本 ${info.latest}，当前 ${info.current || "0.0.0"}`;
+    const validUrl = typeof info.release_url === "string" && info.release_url.startsWith("https://");
+    $("updateLink").hidden = !validUrl;
+    if (validUrl) $("updateLink").href = info.release_url;
+    else $("updateLink").removeAttribute("href");
+    const blocked = String(info.blocked || "").trim();
+    $("updateBlocked").hidden = !blocked;
+    $("updateBlocked").textContent = blocked;
+    $("updateBtn").hidden = Boolean(blocked);
+    $("updateBtn").disabled = updating || restarting;
+    $("snoozeBtn").disabled = updating || restarting;
+  }
+  notice.hidden = !showUpdate;
+
+  const imageNotice = $("imageNotice");
+  const showImage = Boolean(info?.image_stale);
+  if (showImage) {
+    const rebuilding = [...tasks.values()].some(task => task.kind === "rebuild" && !task.done);
+    $("rebuildBtn").hidden = !localInstances().length;
+    $("rebuildBtn").disabled = rebuilding || updating || restarting;
+  }
+  imageNotice.hidden = !showImage;
+}
+
+function savePendingUpdateTarget(version) {
+  const payload = JSON.stringify({ version, until: Date.now() + 300000 });
+  try { sessionStorage.setItem(UPDATE_TARGET_KEY, payload); } catch {}
+  try { localStorage.setItem(UPDATE_TARGET_KEY, payload); } catch {}
+}
+
+function clearPendingUpdateTarget() {
+  try { sessionStorage.removeItem(UPDATE_TARGET_KEY); } catch {}
+  try { localStorage.removeItem(UPDATE_TARGET_KEY); } catch {}
+}
+
+function consumePendingUpdateTarget() {
+  let raw = null;
+  try { raw = sessionStorage.getItem(UPDATE_TARGET_KEY); } catch {}
+  if (!raw) {
+    try { raw = localStorage.getItem(UPDATE_TARGET_KEY); } catch {}
+  }
+  if (!raw) return null;
+  clearPendingUpdateTarget();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.version && Number(parsed.until) > Date.now()) return String(parsed.version);
+  } catch {}
+  return null;
+}
+
+function handlePostUpdateReload(data, err) {
+  const expected = consumePendingUpdateTarget();
+  if (!expected) return;
+  if (data && data.current === expected) {
+    toast(`已更新到 ${expected}`);
+  } else {
+    toast(data?.error || (err ? cleanLog(err.message) : `未能更新到 ${expected}`), true);
+  }
+}
+
+async function checkUpdate({ force = false } = {}) {
+  if (reloading || restarting) return null;
+  if (!force && !updateSupported) return null;
+  const seq = ++updateCheckSeq;
+  stopUpdatePoll();
+  scheduleUpdatePeriodic();
+  const startedAt = Date.now();
+  let polls = 0;
+  let first = true;
+
+  while (seq === updateCheckSeq && !reloading && !restarting) {
+    let data;
+    try {
+      data = await api(first && force ? "/api/update-check?force=1" : "/api/update-check");
+    } catch (err) {
+      if (seq !== updateCheckSeq || reloading || restarting) return null;
+      if (err.status === 404) updateSupported = false;
+      clearTimeout(updatePeriodicTimer);
+      if (updateSupported) scheduleUpdatePeriodic();
+      handlePostUpdateReload(null, err);
+      if (force) throw err;
+      return null;
+    }
+    if (seq !== updateCheckSeq || reloading || restarting) return null;
+    first = false;
+    updateSupported = true;
+    updateInfo = data;
+    renderUpdateNotices();
+    syncAboutVersion();
+    handlePostUpdateReload(data, null);
+
+    if (!data.checking) return data;
+    if (polls >= 20 || Date.now() - startedAt > 38000) return data;
+    polls++;
+    await new Promise(resolve => {
+      cancelUpdateSleep = resolve;
+      updatePollTimer = setTimeout(() => {
+        cancelUpdateSleep = null;
+        resolve();
+      }, 2000);
+    });
+  }
+  return updateInfo;
+}
+
+async function readPingPid() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const response = await fetch("/api/ping", { cache: "no-store", signal: controller.signal });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data?.ok && data.pid !== undefined && data.pid !== null ? data.pid : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function restartLauncher(task, version) {
+  const oldPid = await readPingPid();
+  restarting = true;
+  clearTimeout(pollTimer);
+  stopUpdatePoll();
+  clearTimeout(updatePeriodicTimer);
+  $("offline").hidden = true;
+  task.done = false;
+  task.status = "正在重启启动器…";
+  activeTask = task.id;
+  folded = false;
+  updateChoices();
+  displayTask();
+  renderUpdateNotices();
+  savePendingUpdateTarget(version);
+
+  try {
+    await api("/api/restart-launcher", {});
+  } catch (err) {
+    if (!(err instanceof ServiceDisconnected)) {
+      clearPendingUpdateTarget();
+      restarting = false;
+      task.done = task.failed = true;
+      task.status = "重启失败";
+      task.log += (task.log ? "\n" : "") + cleanLog(err.message);
+      updateChoices();
+      displayTask();
+      renderUpdateNotices();
+      toast(err.message, true);
+      loadState();
+      scheduleUpdatePeriodic();
+      return;
+    }
+  }
+
+  const startedAt = Date.now();
+  await sleep(1000);
+  for (let tries = 0; tries < 60; tries++) {
+    const callStart = Date.now();
+    const pid = await readPingPid();
+    if (pid !== null && (oldPid === null || String(pid) !== String(oldPid))) break;
+    const remaining = 60000 - (Date.now() - startedAt);
+    if (remaining <= 0) break;
+    await sleep(Math.min(remaining, Math.max(200, 1000 - (Date.now() - callStart))));
+  }
+  reloading = true;
+  window.location.reload();
+}
+
+function updateDialog(trigger) {
+  const version = updateInfo?.latest;
+  if (!version || updateInfo?.blocked || restarting) return;
+  const dialog = modal(trigger, {
+    title: "更新 GoldCage",
+    body: "<p>会替换 GoldCage 的程序文件并重启启动器；环境配置、登录状态和正在运行的桌面不受影响。</p>",
+    ok: "更新",
+    async submit(dialog) {
+      await commit(dialog, "正在更新…", async () => {
+        const result = await api("/api/update", { version });
+        dialog.dismiss();
+        if (result.task_id) {
+          watchTask(result.task_id, "", `更新到 ${version}`, {
+            kind: "update",
+            runningStatus: "正在更新…",
+            onSuccess: task => restartLauncher(task, version)
+          });
+          renderUpdateNotices();
+        }
+      });
+    }
+  });
+  dialog.querySelector("h2").textContent = `更新到 ${version}`;
+}
+
+function rebuildDialog(trigger) {
+  const envs = localInstances();
+  if (!envs.length || restarting) return;
+  const preselected = envs.find(running) || envs[0];
+  const dialog = modal(trigger, {
+    title: "重建桌面镜像",
+    body: `
+      <fieldset>
+        <legend>选择环境</legend>
+        <div class="stack" id="rebuildChoices"></div>
+      </fieldset>
+      <p class="warn">重建期间这套桌面会关闭，正在运行的 Claude 任务会中断；登录状态和文件会保留。第一次可能需要 10–30 分钟。其他环境下次重启时换用新镜像。</p>`,
+    ok: "重建镜像",
+    async submit(dialog) {
+      const picked = dialog.querySelector('input[name="rebuildInstance"]:checked')?.value;
+      const item = localInstances().find(row => keyOf(row) === picked);
+      if (!item) throw new Error("请选择要重建的环境");
+      if (busy.has(keyOf(item))) throw new Error("这套环境正在执行其他任务，请稍候再试");
+      await commit(dialog, "正在提交…", () => withBusy(item, "正在重建…", async () => {
+        const result = await action(item, "rebuild");
+        dialog.dismiss();
+        if (result.task_id) {
+          watchTask(result.task_id, keyOf(item), titleOf(item), {
+            kind: "rebuild",
+            runningStatus: "正在重建…",
+            onDone: () => checkUpdate()
+          });
+          renderUpdateNotices();
+        } else {
+          await Promise.all([loadState(), checkUpdate()]);
+        }
+      }));
+    }
+  });
+  const list = $("rebuildChoices");
+  for (const item of envs) {
+    const label = document.createElement("label");
+    label.className = "choice";
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "rebuildInstance";
+    radio.value = keyOf(item);
+    radio.checked = item === preselected;
+    const copy = document.createElement("span");
+    const title = document.createElement("strong");
+    title.textContent = titleOf(item);
+    const status = document.createElement("span");
+    const live = running(item);
+    status.className = `small ${live ? "good" : "muted"}`;
+    status.textContent = live ? "运行中" : "已停止";
+    copy.append(title, status);
+    label.append(radio, copy);
+    list.append(label);
+  }
+  dialog.querySelector('input[name="rebuildInstance"]:checked')?.focus();
+}
+
 // 页面事件委托
 $("query").oninput = renderList;
 $("filters").onclick = event => {
@@ -2150,7 +2852,14 @@ async function dispatch(button) {
   if (act === "start-docker") return startDocker(button);
   if (act === "install-wsl") return installWsl(button);
   if (act === "about") return aboutDialog(button);
+  if (act === "update") return updateDialog(button);
+  if (act === "snooze-update") return snoozeUpdate();
+  if (act === "rebuild-image") return rebuildDialog(button);
   if (act === "adopt") return adoptDialog(button, id);
+  if (act === "open-dir") {
+    await api("/api/open-dir", { path: button.dataset.path || "" });
+    return;
+  }
   if (act === "clear") {
     resetFilter();
     renderList();
@@ -2181,7 +2890,8 @@ async function dispatch(button) {
   switch (act) {
     case "edit-outlet": return outletDialog(trigger, item);
     case "rename": return renameDialog(trigger, item);
-    case "settings": return settingsDialog(trigger, item);
+    case "folders": return settingsDialog(trigger, item, true);
+    case "settings": return settingsDialog(trigger, item, false);
     case "delete": return deleteDialog(trigger, item);
     case "stop": return stopDialog(trigger, item);
     case "restart": return restartDialog(trigger, item);
@@ -2206,11 +2916,14 @@ async function dispatch(button) {
 document.addEventListener("click", event => {
   leaveMenu(event);
   const button = event.target.closest("[data-act]");
-  if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") return;
-  dispatch(button).catch(err => toast(err.message, true));
+  if (!button || button.disabled || button.getAttribute("aria-disabled") === "true" || restarting) return;
+  dispatch(button).catch(err => {
+    if (!restarting || !(err instanceof ServiceDisconnected)) toast(err.message, true);
+  });
 });
 
 loadState();
+checkUpdate();
 </script>
 </body>
 </html>

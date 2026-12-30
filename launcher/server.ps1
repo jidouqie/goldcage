@@ -17,7 +17,7 @@ param(
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $Root = Split-Path -Parent $PSScriptRoot
-Set-Location $Root
+Set-Location -LiteralPath $Root
 $StateFile    = Join-Path $Root '.launcher-state'
 $TaskDir      = Join-Path $Root '.launcher-tasks'
 $RenderScript = Join-Path $Root 'proxy\render-singbox.ps1'
@@ -27,7 +27,7 @@ $UiHtmlPath   = Join-Path $Root 'launcher\ui\index.html'
 $UnsupportedCountries = @('CN','HK','MO','RU','BY','IR','KP','CU','SY','VE','MM','AF','SD','SS','SO','LY','YE','ER','CF','CD','ML','NI')
 
 if (-not (Test-Path -LiteralPath $TaskDir)) {
-    New-Item -ItemType Directory -Force -Path $TaskDir | Out-Null
+    [void][IO.Directory]::CreateDirectory($TaskDir)
 }
 
 # Windows 自带的 PowerShell 5.1 给外部程序传参时会吃掉参数里的双引号，要先转义成 \"；7.3 起已修正，不能重复转义
@@ -41,7 +41,7 @@ function Test-LocalPort([int]$P) {
     try { return ($c.ConnectAsync('127.0.0.1', $P).Wait(350) -and $c.Connected) } catch { return $false } finally { $c.Close() }
 }
 
-function Open-AppWindow([string]$Url, [string]$Size = '1160,800') {
+function Open-AppWindow([string]$Url, [string]$Size = '1160,800', [switch]$IsolatedApp) {
     $pf86 = ${env:ProgramFiles(x86)}
     $candidates = @(
         "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
@@ -52,7 +52,13 @@ function Open-AppWindow([string]$Url, [string]$Size = '1160,800') {
     )
     foreach ($exe in $candidates) {
         if ($exe -and (Test-Path -LiteralPath $exe)) {
-            Start-Process -FilePath $exe -ArgumentList @("--app=$Url", "--window-size=$Size") | Out-Null
+            $argList = @("--app=$Url", "--window-size=$Size")
+            if ($IsolatedApp) {
+                $profDir = Join-Path $Root '.launcher-app-profile'
+                [void][IO.Directory]::CreateDirectory($profDir)
+                $argList += @("--user-data-dir=$profDir", '--no-first-run', '--no-default-browser-check')
+            }
+            Start-Process -FilePath $exe -ArgumentList $argList | Out-Null
             return
         }
     }
@@ -229,7 +235,7 @@ if (-not $Daemon) {
             try {
                 $ping = Invoke-RestMethod -UseBasicParsing -TimeoutSec 1 -Uri "http://127.0.0.1:$oldPort/api/ping"
                 if ($ping.ok) {
-                    if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$oldPort" }
+                    if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$oldPort" -IsolatedApp }
                     Write-Host "✓ GoldCage 启动器已在运行：http://127.0.0.1:$oldPort" -ForegroundColor Green
                     exit 0
                 }
@@ -238,11 +244,14 @@ if (-not $Daemon) {
         Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
     }
 
-    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Daemon', '-ListenPort', "$ListenPort"
-    ) | Out-Null
+    $daemon = $null; $why = ''
+    try {
+        $daemon = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru -ErrorAction Stop -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Daemon', '-ListenPort', "$ListenPort"
+        )
+    } catch { $why = $_.Exception.Message }
 
-    for ($i = 0; $i -lt 35; $i++) {
+    for ($i = 0; $i -lt 110 -and $daemon; $i++) {
         if (Test-Path -LiteralPath $StateFile) {
             $st = (Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8).Trim()
             if ($st -match '^(\d+):(\d+)$') {
@@ -250,7 +259,7 @@ if (-not $Daemon) {
                 try {
                     $ping = Invoke-RestMethod -UseBasicParsing -TimeoutSec 1 -Uri "http://127.0.0.1:$prt/api/ping"
                     if ($ping.ok) {
-                        if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$prt" }
+                        if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$prt" -IsolatedApp }
                         Write-Host "✓ GoldCage 启动器已启动：http://127.0.0.1:$prt" -ForegroundColor Green
                         if ($appOk) { Write-Host "✓ 已在桌面与开始菜单安装「GoldCage」应用，点击即可独立窗口操作 Claude" -ForegroundColor Green }
                         exit 0
@@ -258,13 +267,21 @@ if (-not $Daemon) {
                 } catch { }
             }
         }
+        if ($daemon.HasExited) { $why = "后台服务启动后就退出了（退出码 $($daemon.ExitCode)）"; break }
         Start-Sleep -Milliseconds 180
     }
-    Write-Host "✗ 启动器本地服务未能就绪" -ForegroundColor Red
+    if (-not $why) { $why = '后台服务一直没有回应' }
+    Write-Host "✗ 启动器本地服务未能就绪：$why" -ForegroundColor Red
+    if (-not $NoBrowser) {
+        # 双击启动时窗口是隐藏的，不弹窗用户就什么也看不到
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show("GoldCage 启动器没有打开成功：$why。`n`n可能是端口被占用，或被安全软件拦截。想看详细报错，请在 PowerShell 里运行：`n`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Daemon", 'GoldCage')
+    }
     exit 1
 }
 
 # ================= Daemon 模式：127.0.0.1 本地安全 HTTP/JSON 服务 =================
+. (Join-Path $Root 'windows\self-update.ps1')
 $TokenFile = Join-Path $Root '.launcher-token'
 $BootToken = ''
 if (Test-Path -LiteralPath $TokenFile) {
@@ -283,9 +300,18 @@ for ($try = 0; $try -lt 40; $try++) {
         $l.Start()
         $Listener = $l
         break
-    } catch { $Port++ }
+    } catch {
+        # 面板重启时原窗口仍在轮询旧端口，不能悄悄换一个端口。
+        if ($NoBrowser) { exit 1 }
+        $Port++
+    }
 }
 if (-not $Listener) { exit 1 }
+# Windows 默认让子进程继承监听端口。任务和重启助手会因此占住它，更新后新服务绑不上原端口
+try {
+    Add-Type -Namespace GoldCage -Name Handle -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr h, int mask, int flags);'
+    [void][GoldCage.Handle]::SetHandleInformation($Listener.Server.Handle, 1, 0)
+} catch { }
 [IO.File]::WriteAllText($StateFile, "${PID}:$Port`n", (New-Object Text.UTF8Encoding($false)))
 
 function New-JsonArr([object[]]$Items) {
@@ -308,7 +334,7 @@ function Read-EnvMap([string]$Path) {
 function Test-DefaultConfigured {
     if (Test-Path -LiteralPath (Join-Path $Root 'proxy\sing-box.json')) { return $true }
     $e = Read-EnvMap (Join-Path $Root '.env'); $t = Read-EnvMap (Join-Path $Root '.env.example')
-    return [bool]($e['PROXY_NODE_URL'] -or ($e['DATA_VOLUME'] -and $e['DATA_VOLUME'] -ne $t['DATA_VOLUME']))
+    return [bool]($e['PROXY_NODE_URL'] -or $e['PROXY_WG_URL'] -or ($e['DATA_VOLUME'] -and $e['DATA_VOLUME'] -ne $t['DATA_VOLUME']))
 }
 
 # .env 不存在，或还是从模板原样复制的（自动写入的 LICENSE_KEY、BOX_SCALE 不算）
@@ -333,10 +359,12 @@ function Write-EnvKey([string]$Path, [string]$Key, [string]$Val) {
 
 function Mask-NodeUrl([string]$u) {
     if (-not $u) { return '' }
-    if ($u -match '^([A-Za-z0-9+.\-]+://)([^@#\?]+)@(.+)$') { return "$($Matches[1])***@$($Matches[3])" }
-    if ($u -match '^(?i)(vmess://)(.{10}).+$') { return "$($Matches[1])$($Matches[2])..." }
-    if ($u -match '^(?i)(https?://[^/\?]+)(/.*)$') { return "$($Matches[1])/***" }
-    return $u
+    $m = $u
+    if ($m -match '^([A-Za-z0-9+.\-]+://)([^@#\?]+)@(.+)$') { $m = "$($Matches[1])***@$($Matches[3])" }
+    elseif ($m -match '^(?i)(vmess://)(.{10}).+$') { return "$($Matches[1])$($Matches[2])..." }
+    elseif ($m -match '^(?i)(https?://[^/\?]+)(/.*)$') { return "$($Matches[1])/***" }
+    $m = [regex]::Replace($m, '(?i)((?:[?&])(?:presharedkey|pre_shared_key|psk|privatekey|private_key)=)[^&#]+', '${1}***')
+    return $m
 }
 
 # 从桌面容器内实测出口；三个来源依次尝试，拿到有效 IP 与国家才算成功，全部失败返回 $null
@@ -517,6 +545,243 @@ function Get-ProjectPrefix {
     return 'goldcage'
 }
 
+function Get-HostDefaultDirs {
+    $prof = ($env:USERPROFILE -replace '\\', '/').TrimEnd('/')
+    $deskRaw = [Environment]::GetFolderPath('Desktop')
+    $desk = if ($deskRaw -and (Test-Path -LiteralPath $deskRaw -PathType Container)) { ($deskRaw -replace '\\', '/').TrimEnd('/') } else { '' }
+    $dlRaw = Join-Path $env:USERPROFILE 'Downloads'
+    $dl = if (Test-Path -LiteralPath $dlRaw -PathType Container) { ($dlRaw -replace '\\', '/').TrimEnd('/') } else { '' }
+    $code = if (Test-Path -LiteralPath 'D:\') { 'D:/code' } else { "$prof/code" }
+    return [ordered]@{
+        code_dir      = $code
+        desktop_dir   = $desk
+        downloads_dir = $dl
+        skills_dir    = "$prof/.agents/skills"
+    }
+}
+
+function Test-LocalSocksPort([int]$P) {
+    $c = New-Object Net.Sockets.TcpClient
+    try {
+        if (-not ($c.ConnectAsync('127.0.0.1', $P).Wait(150) -and $c.Connected)) { return $false }
+        $s = $c.GetStream()
+        $s.WriteTimeout = 150
+        $s.ReadTimeout  = 180
+        $s.Write([byte[]](5, 1, 0), 0, 3)
+        $buf = New-Object byte[] 2
+        $n = $s.Read($buf, 0, 2)
+        return ($n -eq 2 -and $buf[0] -eq 5 -and ($buf[1] -eq 0 -or $buf[1] -eq 2))
+    } catch { return $false } finally { $c.Close() }
+}
+
+function Get-DetectedLocalProxyPort([bool]$PreferAuthor = $false) {
+    $cands = New-Object System.Collections.Generic.List[int]
+    if ($PreferAuthor) { [void]$cands.Add(3066) }
+    try {
+        $ie = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($ie -and $ie.ProxyServer) {
+            foreach ($m in [regex]::Matches([string]$ie.ProxyServer, ':([0-9]{2,5})')) {
+                $p = [int]$m.Groups[1].Value
+                if ($p -ge 1 -and $p -le 65535 -and -not $cands.Contains($p)) { [void]$cands.Add($p) }
+            }
+        }
+    } catch { }
+    foreach ($p in @(7890, 7897, 7891, 10808, 10809, 20170, 1080, 3066)) {
+        if (-not $cands.Contains($p)) { [void]$cands.Add($p) }
+    }
+    foreach ($p in $cands) {
+        if (Test-LocalSocksPort $p) { return "$p" }
+    }
+    return ''
+}
+
+function New-X25519KeyPair {
+    Add-Type -AssemblyName System.Numerics -ErrorAction Stop
+    $k = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($k) } finally { $rng.Dispose() }
+    $k[0]  = [byte]($k[0] -band 248)
+    $k[31] = [byte](($k[31] -band 127) -bor 64)
+    $privB64 = [Convert]::ToBase64String($k)
+
+    $P   = ([System.Numerics.BigInteger]::One -shl 255) - 19
+    $A24 = [System.Numerics.BigInteger]::new(121665)
+    $x1  = [System.Numerics.BigInteger]::new(9)
+    $x2  = [System.Numerics.BigInteger]::One
+    $z2  = [System.Numerics.BigInteger]::Zero
+    $x3  = [System.Numerics.BigInteger]::new(9)
+    $z3  = [System.Numerics.BigInteger]::One
+    $swap = 0
+
+    for ($t = 254; $t -ge 0; $t--) {
+        $kt = ([int]$k[$t -shr 3] -shr ($t -band 7)) -band 1
+        $swap = $swap -bxor $kt
+        if ($swap -ne 0) {
+            $tmp = $x2; $x2 = $x3; $x3 = $tmp
+            $tmp = $z2; $z2 = $z3; $z3 = $tmp
+        }
+        $swap = $kt
+        $A  = ($x2 + $z2) % $P
+        $AA = ($A * $A) % $P
+        $B  = ($x2 - $z2) % $P; if ($B.Sign -lt 0) { $B += $P }
+        $BB = ($B * $B) % $P
+        $E  = ($AA - $BB) % $P; if ($E.Sign -lt 0) { $E += $P }
+        $C  = ($x3 + $z3) % $P
+        $D  = ($x3 - $z3) % $P; if ($D.Sign -lt 0) { $D += $P }
+        $DA = ($D * $A) % $P
+        $CB = ($C * $B) % $P
+        $sum = ($DA + $CB) % $P
+        $x3 = ($sum * $sum) % $P
+        $dif = ($DA - $CB) % $P; if ($dif.Sign -lt 0) { $dif += $P }
+        $z3 = ($x1 * (($dif * $dif) % $P)) % $P
+        $x2 = ($AA * $BB) % $P
+        $z2 = ($E * (($AA + $A24 * $E) % $P)) % $P
+    }
+    if ($swap -ne 0) {
+        $tmp = $x2; $x2 = $x3; $x3 = $tmp
+        $tmp = $z2; $z2 = $z3; $z3 = $tmp
+    }
+    $zInv = [System.Numerics.BigInteger]::ModPow($z2, $P - 2, $P)
+    $res  = ($x2 * $zInv) % $P
+    if ($res.Sign -lt 0) { $res += $P }
+    $le = $res.ToByteArray()
+    $pub = New-Object byte[] 32
+    [Array]::Copy($le, 0, $pub, 0, [Math]::Min(32, $le.Length))
+    return @{ priv = $privB64; pub = [Convert]::ToBase64String($pub) }
+}
+
+function Invoke-GenerateWarp($Body) {
+    try { $kp = New-X25519KeyPair }
+    catch { return @{ ok = $false; error = "生成 WireGuard 密钥失败：$($_.Exception.Message)" } }
+
+    $tos = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    $payloadObj = [ordered]@{
+        key           = $kp.pub
+        install_id    = ''
+        fcm_token     = ''
+        tos           = $tos
+        model         = 'PC'
+        serial_number = ''
+        locale        = 'en_US'
+    }
+    $payload = $payloadObj | ConvertTo-Json -Compress
+    $regUrl = 'https://api.cloudflareclient.com/v0a2158/reg'
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $tmpPayload = Join-Path ([IO.Path]::GetTempPath()) ("gc-warp-" + [guid]::NewGuid().ToString('N') + ".json")
+    [IO.File]::WriteAllText($tmpPayload, $payload, (New-Object Text.UTF8Encoding($false)))
+
+    $respRaw = ''
+    $bName = ''; $tmpMix = ''
+    try {
+        $baseArgs = @('-fsSL', '-m', '8', '-X', 'POST',
+            '-H', 'Content-Type: application/json',
+            '-H', 'Accept: application/json',
+            '-H', 'CF-Client-Version: a-6.10-2158',
+            '-H', 'User-Agent: okhttp/3.12.1',
+            '--data-binary', "@$tmpPayload", $regUrl)
+
+        # 1) 直连或本机 TUN
+        $out = (& $curl @baseArgs 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and $out -match '"config"\s*:') { $respRaw = $out }
+
+        # 2) 借道表单当前填写的前置代理
+        if (-not $respRaw -and $Body) {
+            $bMode = [string]$Body.mode
+            if ($bMode -eq 'port' -and $Body.port) {
+                $cp = (([string]$Body.port).Trim() -replace '^[A-Za-z0-9]+://', '').TrimEnd('/')
+                $px = if ($cp -match '^\d{1,5}$') { "127.0.0.1:$cp" } elseif ($cp -match '^([^:]+):(\d{1,5})$') {
+                    $h = if ($Matches[1] -in @('localhost','host.docker.internal')) { '127.0.0.1' } else { $Matches[1] }
+                    "${h}:$($Matches[2])"
+                } else { '' }
+                if ($px) {
+                    $out = (& $curl '--socks5-hostname' $px @baseArgs 2>$null) -join "`n"
+                    if ($LASTEXITCODE -eq 0 -and $out -match '"config"\s*:') { $respRaw = $out }
+                }
+            } elseif ($bMode -eq 'node' -and $Body.node_url -and ([string]$Body.node_url -notmatch '(?i)\[Interface\]')) {
+                $tmpMix = Join-Path ([IO.Path]::GetTempPath()) ("gc-warpsb-" + [guid]::NewGuid().ToString('N') + ".json")
+                $bp = 18940; while ($bp -lt 18995 -and (Test-LocalPort $bp)) { $bp++ }
+                $nurl = [string]$Body.node_url; $subn = [string]$Body.sub_node
+                $rOk = $false
+                if ($nurl -match '^(?i)https?://.+/.+') {
+                    $stmp = "$tmpMix.sub"
+                    & $curl -fsSL -m 10 -A 'sing-box/1.14' $nurl -o $stmp 2>$null
+                    $sel = if ($subn) { $subn } else { '1' }
+                    & powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -SubFile $stmp -Select $sel -MixedOnly 1080 -Out $tmpMix *> $null
+                    $rOk = ($LASTEXITCODE -eq 0)
+                    Remove-Item -LiteralPath $stmp -Force -ErrorAction SilentlyContinue
+                } else {
+                    & powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -Uri $nurl -MixedOnly 1080 -Out $tmpMix *> $null
+                    $rOk = ($LASTEXITCODE -eq 0)
+                }
+                if ($rOk -and (Test-Path -LiteralPath $tmpMix)) {
+                    $bName = "goldcage-warp-$PID-" + (Get-Random -Minimum 1000 -Maximum 9999)
+                    $mSrc = ($tmpMix -replace '\\', '/')
+                    docker run -d --rm --name $bName --add-host "host.docker.internal:host-gateway" -p "127.0.0.1:${bp}:1080" -v "${mSrc}:/etc/sing-box/config.json:ro" ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/config.json *> $null
+                    for ($w = 0; $w -lt 25; $w++) { if (Test-LocalSocksPort $bp) { break }; Start-Sleep -Milliseconds 200 }
+                    $out = (& $curl '--socks5-hostname' "127.0.0.1:$bp" @baseArgs 2>$null) -join "`n"
+                    if ($LASTEXITCODE -eq 0 -and $out -match '"config"\s*:') { $respRaw = $out }
+                }
+            }
+        }
+
+        # 3) 尝试自动识别的本机 SOCKS5 端口
+        if (-not $respRaw) {
+            $det = Get-DetectedLocalProxyPort ((Get-ProjectPrefix) -eq 'goldcage-author')
+            if ($det) {
+                $out = (& $curl '--socks5-hostname' "127.0.0.1:$det" @baseArgs 2>$null) -join "`n"
+                if ($LASTEXITCODE -eq 0 -and $out -match '"config"\s*:') { $respRaw = $out }
+            }
+        }
+    } finally {
+        if ($bName) { try { docker rm -f $bName *> $null } catch { } }
+        if ($tmpMix) { Remove-Item -LiteralPath $tmpMix -Force -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $tmpPayload -Force -ErrorAction SilentlyContinue
+    }
+
+    if (-not $respRaw) {
+        return @{ ok = $false; error = '连接 Cloudflare 注册接口失败，请先打开本机代理或先在上方填好前置节点后再试' }
+    }
+    try {
+        $data = $respRaw | ConvertFrom-Json -ErrorAction Stop
+        $cfg = $data.config
+        if (-not $cfg) { throw '缺少 config 字段' }
+        $v4 = [string]$cfg.interface.addresses.v4
+        $v6 = [string]$cfg.interface.addresses.v6
+        if (-not $v4) { throw '缺少内网地址' }
+        if ($v4 -notmatch '/') { $v4 = "$v4/32" }
+        if ($v6 -and $v6 -notmatch '/') { $v6 = "$v6/128" }
+        $peer0 = if ($cfg.peers -and @($cfg.peers).Count -gt 0) { $cfg.peers[0] } else { $null }
+        $peerPub = if ($peer0 -and $peer0.public_key) { [string]$peer0.public_key } else { 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=' }
+        $epHost = if ($peer0 -and $peer0.endpoint -and $peer0.endpoint.host) { [string]$peer0.endpoint.host } else { 'engage.cloudflareclient.com:2408' }
+        $epHost = $epHost -replace ':0$', ':2408'
+        if ($epHost -notmatch ':\d+$') { $epHost = "${epHost}:2408" }
+        $resLine = ''
+        if ($cfg.client_id) {
+            $cidBytes = [Convert]::FromBase64String([string]$cfg.client_id)
+            if ($cidBytes.Length -ge 3) {
+                $resLine = "Reserved = [$($cidBytes[0]), $($cidBytes[1]), $($cidBytes[2])]`n"
+            }
+        }
+        $addrLine = if ($v6) { "$v4, $v6" } else { $v4 }
+        $conf = "# Cloudflare-WARP`n[Interface]`nPrivateKey = $($kp.priv)`nAddress = $addrLine`nDNS = 1.1.1.1`nMTU = 1280`n`n[Peer]`nPublicKey = $peerPub`nEndpoint = $epHost`nAllowedIPs = 0.0.0.0/0, ::/0`n$resLine"
+        return @{ ok = $true; conf = $conf; endpoint = $epHost; address = $v4 }
+    } catch {
+        return @{ ok = $false; error = "解析 Cloudflare WARP 配置失败：$($_.Exception.Message)" }
+    }
+}
+
+function Ensure-DefaultDirIfNeeded($Value) {
+    if ($Value -isnot [string] -or -not $Value.Trim()) { return }
+    $norm = $Value.Trim().Replace('\', '/').TrimEnd('/')
+    $defs = Get-HostDefaultDirs
+    foreach ($v in $defs.Values) {
+        if ($v -and $norm -ieq $v) {
+            try { New-Item -ItemType Directory -Force -Path $norm -ErrorAction SilentlyContinue | Out-Null } catch { }
+            break
+        }
+    }
+}
+
 function Get-EnvSettings($Map, [int]$DefaultPort) {
     $mem = 8   # compose.yaml 的 MEM_LIMIT 缺省值
     if ($Map.MEM_LIMIT -match '^([0-9]+)([gm])$') {
@@ -524,15 +789,16 @@ function Get-EnvSettings($Map, [int]$DefaultPort) {
         if ($Matches[2] -eq 'm') { $mem = [int]($mem / 1024) }
     }
     return [ordered]@{
-        mem_gb        = $mem
-        scale         = $(if ($Map.BOX_SCALE -eq '1') { '1' } else { '2' })
-        quality       = $(if ($Map.BOX_FULLCOLOR -eq 'true') { 'full' } else { 'standard' })
-        skills_dir    = [string]$Map.SKILLS_DIR
-        desktop_dir   = [string]$Map.DESKTOP_DIR
-        downloads_dir = [string]$Map.DOWNLOADS_DIR
-        code_dir      = [string]$Map.CODE_DIR
-        desktop_port  = $(if ($Map.DESKTOP_PORT) { [int]$Map.DESKTOP_PORT } else { $DefaultPort })
-        extra_ports   = [string]$Map.BOX_EXTRA_PORTS
+        mem_gb          = $mem
+        scale           = $(if ($Map.BOX_SCALE -eq '1') { '1' } else { '2' })
+        quality         = $(if ($Map.BOX_FULLCOLOR -eq 'true') { 'full' } else { 'standard' })
+        hostrun_enabled = ($Map.HOSTRUN_ENABLED -ne '0')
+        skills_dir      = [string]$Map.SKILLS_DIR
+        desktop_dir     = [string]$Map.DESKTOP_DIR
+        downloads_dir   = [string]$Map.DOWNLOADS_DIR
+        code_dir        = [string]$Map.CODE_DIR
+        desktop_port    = $(if ($Map.DESKTOP_PORT) { [int]$Map.DESKTOP_PORT } else { $DefaultPort })
+        extra_ports     = [string]$Map.BOX_EXTRA_PORTS
     }
 }
 
@@ -625,19 +891,26 @@ function Save-Settings($Request) {
         if ($normalized -ne $active.extra_ports) { $changes.BOX_EXTRA_PORTS = $normalized }
     } catch { $errors.extra_ports = $_.Exception.Message }
 
-    if ($em.HOSTRUN_ENABLED -ne '0') {
-        $dirs = [ordered]@{}; $changed = $false
-        foreach ($field in @('skills_dir','desktop_dir','downloads_dir','code_dir')) {
-            try {
-                $value = ConvertTo-SharedDir $Request.$field
-                $dirs[$field.ToUpperInvariant()] = $value
-                if ($value -ne $active[$field].Replace('\', '/').TrimEnd('/')) { $changed = $true }
-            } catch { $errors[$field] = $_.Exception.Message }
-        }
-        if ($changed) {
-            foreach ($key in $dirs.Keys) { $changes[$key] = $dirs[$key] }
-            $changes.BOX_DIRS_SET = '1'
-        }
+    $curHr = ($em.HOSTRUN_ENABLED -ne '0')
+    if ($null -ne $Request.hostrun_enabled) {
+        $wantHr = [bool]$Request.hostrun_enabled
+        if ($wantHr -ne $curHr) { $changes.HOSTRUN_ENABLED = $(if ($wantHr) { '1' } else { '0' }) }
+    }
+
+    $dirs = [ordered]@{}; $changed = $false
+    foreach ($field in @('skills_dir','desktop_dir','downloads_dir','code_dir')) {
+        if (-not $Request.PSObject.Properties[$field]) { continue }
+        try {
+            Ensure-DefaultDirIfNeeded $Request.$field
+            $value = ConvertTo-SharedDir $Request.$field
+            $dirs[$field.ToUpperInvariant()] = $value
+            if ($value -ne $active[$field].Replace('\', '/').TrimEnd('/')) { $changed = $true }
+        } catch { $errors[$field] = $_.Exception.Message }
+    }
+    # 开关互通时也要记下目录选择：否则留空的目录会在下次启动时被填回默认路径
+    if ($changed -or ($dirs.Count -and $changes.Contains('HOSTRUN_ENABLED'))) {
+        foreach ($key in $dirs.Keys) { $changes[$key] = $dirs[$key] }
+        $changes.BOX_DIRS_SET = '1'
     }
     if ($errors.Count) { return @{ ok = $false; error = '请检查标出的设置'; errors = $errors } }
 
@@ -759,24 +1032,47 @@ function Get-LauncherState {
 
         $sbRel = if ($em['SINGBOX_CONFIG']) { $em['SINGBOX_CONFIG'] } elseif ($nm -eq 'default') { './proxy/sing-box.json' } else { "./instances/$nm/sing-box.json" }
         $sbAbs = if ($dinfo -and $dinfo.sb_path -and (Test-Path -LiteralPath $dinfo.sb_path)) { $dinfo.sb_path } else { Join-Path $Root (($sbRel -replace '^\./', '') -replace '/', '\') }
-        $obProto = ''; $obEp = ''
+        $obProto = ''; $obEp = ''; $baseProto = ''
         if (Test-Path -LiteralPath $sbAbs) {
             try {
                 $j = Get-Content -LiteralPath $sbAbs -Raw -Encoding UTF8 | ConvertFrom-Json
-                $ob = $j.outbounds[0]
-                $obProto = [string]$ob.type
-                $srv = [string]$ob.server
-                $sp = if ($ob.server_port) { "$($ob.server_port)" } elseif ($ob.server_ports) { ($ob.server_ports -join ',') } else { '' }
-                $obEp = if ($srv -eq 'host.docker.internal') { "127.0.0.1:$sp" } elseif ($srv) { "${srv}:$sp" } else { '' }
+                if ($j.outbounds -and @($j.outbounds).Count -gt 0) {
+                    $ob = $j.outbounds[0]
+                    $baseProto = [string]$ob.type
+                    $srv = [string]$ob.server
+                    $sp = if ($ob.server_port) { "$($ob.server_port)" } elseif ($ob.server_ports) { ($ob.server_ports -join ',') } else { '' }
+                    $obEp = if ($srv -eq 'host.docker.internal') { "127.0.0.1:$sp" } elseif ($srv) { "${srv}:$sp" } else { '' }
+                    $obProto = $baseProto
+                }
+                if ($j.endpoints -and @($j.endpoints).Count -gt 0) {
+                    $wge = @($j.endpoints | Where-Object { $_.tag -eq 'upstream-proxy' } | Select-Object -First 1)[0]
+                    if (-not $wge) { $wge = $j.endpoints[-1] }
+                    if ($wge -and ([string]$wge.type).ToLowerInvariant() -eq 'wireguard') {
+                        $p0 = if ($wge.peers -and @($wge.peers).Count -gt 0) { $wge.peers[0] } else { $null }
+                        $wsrv = if ($p0) { [string]$p0.address } else { '' }
+                        $wprt = if ($p0) { "$($p0.port)" } else { '' }
+                        $wep = if ($wsrv -eq 'host.docker.internal') { "127.0.0.1:$wprt" } elseif ($wsrv) { "${wsrv}:$wprt" } else { '' }
+                        if ($wge.detour -and $baseProto) {
+                            $obProto = "wireguard+$baseProto"
+                            $obEp = if ($wep -and $obEp) { "$wep (经 $obEp)" } elseif ($wep) { $wep } else { $obEp }
+                        } else {
+                            $obProto = 'wireguard'; $baseProto = 'wireguard'; $obEp = $wep
+                        }
+                    }
+                }
             } catch { }
         }
 
-        $pmode = if ($em['PROXY_MODE']) { $em['PROXY_MODE'] } elseif ($em['PROXY_NODE_URL']) { 'node' } elseif ($obProto -and $obProto -ne 'socks') { 'node' } else { 'port' }
-        $pport = if ($em['PROXY_PORT']) { $em['PROXY_PORT'] } elseif ($obProto -eq 'socks' -and $obEp -match ':(\d+)$') { $Matches[1] } elseif ($prefix -eq 'goldcage-author') { '3066' } else { '7890' }
+        $pmode = if ($em['PROXY_MODE']) { $em['PROXY_MODE'] } elseif ($em['PROXY_NODE_URL']) { 'node' } elseif ($baseProto -and $baseProto -ne 'socks') { 'node' } else { 'port' }
+        $pport = if ($em['PROXY_PORT']) { $em['PROXY_PORT'] } elseif ($baseProto -eq 'socks' -and $obEp -match '(?:^|经\s*)127\.0\.0\.1:(\d+)') { $Matches[1] } elseif ($prefix -eq 'goldcage-author') { '3066' } else { '7890' }
         $nurl  = [string]$em['PROXY_NODE_URL']
+        $wgurl = [string]$em['PROXY_WG_URL']
         $nlabel = ''
-        if ($nurl -match '#(.+)$') {
-            try { $nlabel = [Uri]::UnescapeDataString(($Matches[1] -replace '\+', ' ')) } catch { $nlabel = $Matches[1] }
+        foreach ($candUrl in @($wgurl, $nurl)) {
+            if ($candUrl -match '#(.+)$') {
+                try { $nlabel = [Uri]::UnescapeDataString(($Matches[1] -replace '\+', ' ')) } catch { $nlabel = $Matches[1] }
+                if ($nlabel) { break }
+            }
         }
         $volName = if ($em['DATA_VOLUME']) { $em['DATA_VOLUME'] } elseif ($dinfo -and $dinfo.data_volume) { $dinfo.data_volume } elseif ($nm -eq 'default') { 'desktop_config' } else { "desktop-${nm}_config" }
         $usedVols[$volName] = $true
@@ -800,6 +1096,9 @@ function Get-LauncherState {
             proxy_node_url        = $nurl
             proxy_node_url_masked = (Mask-NodeUrl $nurl)
             proxy_sub_node        = [string]$em['PROXY_SUB_NODE']
+            proxy_wg_url          = $wgurl
+            proxy_wg_url_masked   = (Mask-NodeUrl $wgurl)
+            wg_enabled            = ([bool]$wgurl -or ($obProto -match '\+'))
             outlet_proto          = $(if ($obProto) { $obProto } elseif ($pmode -eq 'port') { 'socks5' } else { 'node' })
             outlet_endpoint       = $obEp
             outlet_label          = $nlabel
@@ -837,6 +1136,8 @@ function Get-LauncherState {
         author_mode    = $author
         docker         = [ordered]@{ installed = ($dRun -or (Test-DockerInstalled)); running = $dRun; starting = $dStarting; wsl = $(if ($dRun) { 'ready' } else { Get-WslStatus }); arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }); ncpu = $ncpu; mem_gb = $memGb; image_ready = $imgReady }
         summary        = [ordered]@{ total = $instList.Count; running = $runCnt; stopped = $stopCnt }
+        default_dirs   = (Get-HostDefaultDirs)
+        detected_port  = (Get-DetectedLocalProxyPort ($prefix -eq 'goldcage-author'))
         orphan_volumes = $orphans
         instances      = $instList
     }
@@ -851,28 +1152,92 @@ function Test-DesktopRunning([string]$Name) {
     return $false
 }
 
+function Test-LocalRebuild([string]$Name) {
+    if ($Name -cnotmatch '\A[a-z0-9][a-z0-9-]*\z' -or $Name -eq 'all') { return $false }
+    try {
+        $dir = $Root
+        $prefix = Get-ProjectPrefix
+        $projects = @($prefix, 'claudebox')
+        if ($prefix -ne 'goldcage') { $projects += 'goldcage' }
+        if ($Name -ne 'default') {
+            $dir = Join-Path $Root 'instances'
+            Assert-NoLink $dir
+            $dir = Join-Path $dir $Name
+            Assert-NoLink $dir
+            $projects = @("$prefix-$Name")
+            if ($prefix -ne 'goldcage') { $projects += "goldcage-$Name" }
+        }
+        $file = Join-Path $dir '.env'
+        Assert-NoLink $file
+        if (-not [IO.File]::Exists($file)) { return $false }
+        # 同名 compose 项目可能由另一个安装目录创建，不能只凭本地 .env 就重建。
+        Update-DockerPath
+        if (Get-Command docker.exe -ErrorAction SilentlyContinue) {
+            foreach ($project in $projects) {
+                $argsText = 'ps -a --filter label=com.docker.compose.project=' + $project + ' --format "{{.Label \"com.docker.compose.project.working_dir\"}}"'
+                $dirs = Invoke-DockerRead $argsText 3000
+                foreach ($wd in ($dirs -split '\r?\n')) {
+                    if ($wd -and [IO.Path]::GetFullPath($wd).TrimEnd('\') -ne $Root.TrimEnd('\')) { return $false }
+                }
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
 # 任务运行时日志正被写入，必须允许共享读写才能打开
 function Read-SharedText([string]$Path) {
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     try { return (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)).ReadToEnd() } finally { $fs.Dispose() }
 }
 
-function Start-LauncherTask([string[]]$PsArgs) {
+function Test-LauncherTask([string]$Id, [switch]$UpdateOnly) {
+    # 光看 .exit 会被崩溃遗留的任务卡住，光看 PID 又可能认错重用该 PID 的进程。
+    if ([IO.File]::Exists((Join-Path $TaskDir "$Id.exit"))) { return $false }
+    try {
+        $info = [IO.File]::ReadAllText((Join-Path $TaskDir "$Id.pid")).Split(':')
+        if ($UpdateOnly -and $info[2] -ne 'update') { return $false }
+        $proc = [Diagnostics.Process]::GetProcessById([int]$info[0])
+        try { return (-not $proc.HasExited -and $proc.StartTime.ToFileTimeUtc() -eq [long]$info[1]) }
+        finally { $proc.Dispose() }
+    } catch { return $false }
+}
+
+function Test-LauncherBusy([switch]$UpdateOnly) {
+    foreach ($file in (Get-ChildItem -LiteralPath $TaskDir -Filter '*.pid' -File)) {
+        if (Test-LauncherTask $file.BaseName -UpdateOnly:$UpdateOnly) { return $true }
+    }
+    return $false
+}
+
+function Start-LauncherTask([string[]]$PsArgs, [switch]$IsUpdate) {
+    $ErrorActionPreference = 'Stop'
     $tid = "t_" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + "_" + (Get-Random -Minimum 1000 -Maximum 9999)
     $logFile  = Join-Path $TaskDir "$tid.log"
     $exitFile = Join-Path $TaskDir "$tid.exit"
+    $pidFile  = Join-Path $TaskDir "$tid.pid"
     $runner   = Join-Path $TaskDir "$tid.ps1"
     $quoted   = ($PsArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
     $body = @(
         "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
-        "Set-Location '$($Root -replace "'", "''")'",
-        "& powershell.exe -NoProfile -ExecutionPolicy Bypass $quoted *>&1 | Tee-Object -FilePath '$($logFile -replace "'", "''")'",
-        "`$ec = `$LASTEXITCODE; if (`$null -eq `$ec) { `$ec = 0 }",
-        "[IO.File]::WriteAllText('$($exitFile -replace "'", "''")', ""`$ec`n"")"
+        "Set-Location -LiteralPath '$($Root -replace "'", "''")'",
+        "& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass $quoted *>&1 | Out-File -LiteralPath '$($logFile -replace "'", "''")' -Encoding UTF8 -Width 4096",
+        "`$ec = `$LASTEXITCODE; if (`$null -eq `$ec) { `$ec = 1 }",
+        "`$exitFile = '$($exitFile -replace "'", "''")'",
+        '[IO.File]::WriteAllText("$exitFile.tmp", [string]$ec)',
+        '[IO.File]::Move("$exitFile.tmp", $exitFile)',
+        "[IO.File]::Delete('$($pidFile -replace "'", "''")')"
     ) -join "`r`n"
     [IO.File]::WriteAllText($runner, $body, [Text.Encoding]::UTF8)
     [IO.File]::WriteAllText($logFile, '')   # 先占位：任务进程要一两秒才写日志，期间查询不能回「任务不存在」
-    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $runner + '"')) | Out-Null
+    $proc = Start-HiddenPowerShell $runner
+    try {
+        $kind = if ($IsUpdate) { 'update' } else { 'desktop' }
+        [IO.File]::WriteAllText($pidFile, "$($proc.Id):$($proc.StartTime.ToFileTimeUtc()):$kind")
+    } catch {
+        if (-not $proc.HasExited) { $proc.Kill() }
+        throw
+    } finally { $proc.Dispose() }
     return $tid
 }
 
@@ -889,6 +1254,7 @@ function Send-JsonResponse($Stream, [string]$Status, $Obj) {
     Send-HttpResponse $Stream $Status 'application/json; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($json))
 }
 
+$Pickers = @()
 $env:GC_PANEL = '1'   # 任务由面板发起：启动被拦下时输出 GC_BLOCKED 行，由页面弹窗询问
 
 while ($true) {
@@ -953,6 +1319,10 @@ while ($true) {
             $client.Close(); continue
         }
 
+        if ($method -eq 'GET' -and $path -eq '/api/update-check') {
+            Send-JsonResponse $stream '200 OK' (Get-UpdateStatus ($qs -match '(?:^|&)force=1(?:&|$)'))
+            $client.Close(); continue
+        }
         if ($method -eq 'GET' -and $path -eq '/api/state') {
             Send-JsonResponse $stream '200 OK' (Get-LauncherState)
             $client.Close(); continue
@@ -964,9 +1334,12 @@ while ($true) {
                 Send-JsonResponse $stream '200 OK' @{ ok = $false; error = '任务不存在' }
             } else {
                 $lg = Read-SharedText $lf
+                $running = Test-LauncherTask $tid
                 if (Test-Path -LiteralPath $ef) {
                     $ec = [int](([IO.File]::ReadAllText($ef)).Trim())
                     Send-JsonResponse $stream '200 OK' @{ ok = $true; running = $false; exit_code = $ec; log = $lg }
+                } elseif (-not $running) {
+                    Send-JsonResponse $stream '200 OK' @{ ok = $true; running = $false; exit_code = 1; log = "$lg`n任务意外退出，请重试" }
                 } else {
                     Send-JsonResponse $stream '200 OK' @{ ok = $true; running = $true; exit_code = 0; log = $lg }
                 }
@@ -975,6 +1348,31 @@ while ($true) {
         }
 
         if ($method -eq 'POST') {
+            if ($path -eq '/api/update' -or $path -eq '/api/restart-launcher') {
+                try {
+                    $reason = ''
+                    if (Test-LauncherBusy) { $reason = '有任务正在运行，请稍后再试' }
+                    elseif ($path -eq '/api/update') {
+                        $request = $bodyText | ConvertFrom-Json -ErrorAction SilentlyContinue
+                        $reason = Get-UpdateRefusal $request.version
+                    }
+                    if ($reason) {
+                        $result = @{ ok = $false; error = $reason }
+                    } elseif ($path -eq '/api/update') {
+                        $v = ConvertTo-UpdateVersion $request.version
+                        $stamp = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc()
+                        $tid = Start-LauncherTask @('-File', $UpdateScript, '-Action', 'apply', '-Version', $v, '-OldPid', "$PID", '-OldStart', "$stamp") -IsUpdate
+                        $result = @{ ok = $true; task_id = $tid }
+                    } else {
+                        Start-LauncherRestart $Port
+                        $result = @{ ok = $true }
+                    }
+                } catch { $result = @{ ok = $false; error = $UpdateIoError } }
+                Send-JsonResponse $stream '200 OK' $result
+                $client.Close()
+                if ($result.ok -and $path -eq '/api/restart-launcher') { $Listener.Stop(); break }
+                continue
+            }
             if ($path -eq '/api/settings') {
                 try { $result = Save-Settings ($bodyText | ConvertFrom-Json -ErrorAction Stop) }
                 catch { $result = @{ ok = $false; error = '无法保存设置，请检查环境文件和目录权限'; errors = @{} } }
@@ -983,6 +1381,78 @@ while ($true) {
             }
 
             $jb = if ($bodyText) { $bodyText | ConvertFrom-Json } else { [pscustomobject]@{} }
+
+            if ($path -eq '/api/pick-folder') {
+                $cur = if ($jb.current) { ([string]$jb.current).Trim().Replace('/', '\') } else { '' }
+                $lbl = if ($jb.label)   { "选择要映射到隔离桌面的「$([string]$jb.label)」文件夹" } else { '选择要映射到隔离桌面的本机文件夹' }
+                $startDir = if ($cur -and (Test-Path -LiteralPath $cur -PathType Container)) { $cur } else { $env:USERPROFILE }
+                $pickerCode = @"
+Add-Type -AssemblyName System.Windows.Forms
+`$owner = New-Object System.Windows.Forms.Form
+`$owner.TopMost = `$true; `$owner.ShowInTaskbar = `$false; `$owner.Opacity = 0
+`$owner.StartPosition = 'CenterScreen'; `$owner.Size = New-Object System.Drawing.Size(1,1)
+`$owner.Show(); `$owner.Activate()
+`$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+`$dlg.Description = '$($lbl -replace "'", "''")'
+`$dlg.SelectedPath = '$($startDir -replace "'", "''")'
+`$dlg.ShowNewFolderButton = `$true
+`$res = `$dlg.ShowDialog(`$owner)
+`$owner.Close()
+if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
+    Write-Output ("PICKED|" + `$dlg.SelectedPath)
+} else {
+    Write-Output "CANCEL"
+}
+"@
+                $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pickerCode))
+                # 选择窗口可能开很久，放到后台线程里等结果并回复，主循环继续处理其他请求
+                $worker = [powershell]::Create()
+                [void]$worker.AddScript({
+                    param($client, $stream, $enc, $defs)
+                    foreach ($name in $defs.Keys) { Set-Item -LiteralPath "function:$name" -Value ([scriptblock]::Create($defs[$name])) }
+                    try {
+                        $pOut = (& powershell.exe -NoProfile -STA -WindowStyle Hidden -EncodedCommand $enc 2>$null) -join "`n"
+                        if ($pOut -match '(?m)^PICKED\|(.+)$') {
+                            try { $reply = @{ ok = $true; path = (ConvertTo-SharedDir $Matches[1].Trim()) } }
+                            catch { $reply = @{ ok = $false; error = $_.Exception.Message } }
+                        } elseif ($pOut -match '(?m)^CANCEL$') {
+                            $reply = @{ ok = $true; cancelled = $true }
+                        } else {
+                            $reply = @{ ok = $false; error = '未能打开系统文件夹选择窗口，也可直接粘贴文件夹路径' }
+                        }
+                        Send-JsonResponse $stream '200 OK' $reply
+                    } catch { } finally { $client.Close() }
+                }.ToString())
+                $defs = @{}
+                foreach ($name in @('ConvertTo-SharedDir', 'Send-HttpResponse', 'Send-JsonResponse')) { $defs[$name] = (Get-Command $name).Definition }
+                foreach ($arg in @($client, $stream, $enc, $defs)) { [void]$worker.AddArgument($arg) }
+                $Pickers = @($Pickers | Where-Object { $_ -and $_.InvocationStateInfo.State -eq 'Running' }) + $worker
+                [void]$worker.BeginInvoke()
+                $client = $null; continue
+            }
+
+            if ($path -eq '/api/open-dir') {
+                try {
+                    $norm = ConvertTo-SharedDir ([string]$jb.path)
+                    if (-not $norm) { throw '目录路径为空' }
+                    Start-Process -FilePath 'explorer.exe' -ArgumentList ($norm -replace '/', '\') | Out-Null
+                    Send-JsonResponse $stream '200 OK' @{ ok = $true }
+                } catch {
+                    Send-JsonResponse $stream '200 OK' @{ ok = $false; error = $_.Exception.Message }
+                }
+                $client.Close(); continue
+            }
+
+            if ($path -eq '/api/generate-warp') {
+                Send-JsonResponse $stream '200 OK' (Invoke-GenerateWarp $jb)
+                $client.Close(); continue
+            }
+
+            if (($path -in @('/api/create','/api/update-outlet') -or
+                ($path -eq '/api/action' -and $jb.action -in @('start','restart','rebuild'))) -and (Test-LauncherBusy -UpdateOnly)) {
+                Send-JsonResponse $stream '200 OK' @{ ok = $false; error = '正在更新启动器，请稍后再试' }
+                $client.Close(); continue
+            }
 
             if ($path -eq '/api/parse-sub') {
                 $subTmp = Join-Path ([IO.Path]::GetTempPath()) ("gc-sub-" + [guid]::NewGuid().ToString('N') + ".txt")
@@ -1005,9 +1475,18 @@ while ($true) {
 
             if ($path -eq '/api/precheck') {
                 $mode = [string]$jb.mode; $prt = [string]$jb.port; $nurl = [string]$jb.node_url; $subn = [string]$jb.sub_node
+                $wgRaw = if ($jb.wg_url) { ([string]$jb.wg_url).Trim() } else { '' }
                 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-                $testProxy = ''; $summary = ''; $bName = ''; $tmpMix = ''
+                $testProxy = ''; $summary = ''; $bName = ''; $tmpMix = ''; $tmpWg = ''; $tmpPri = ''; $reached = $false
                 try {
+                    $wgArgs = @()
+                    if ($wgRaw) {
+                        $tmpWg = Join-Path ([IO.Path]::GetTempPath()) ("gc-pcwg-" + [guid]::NewGuid().ToString('N') + ".conf")
+                        [IO.File]::WriteAllText($tmpWg, $wgRaw, (New-Object Text.UTF8Encoding($false)))
+                        $normCheck = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -NormalizeWg -WgFile $tmpWg 2>&1) -join ' '
+                        if ($LASTEXITCODE -ne 0) { throw $normCheck }
+                        $wgArgs = @('-WgFile', $tmpWg)
+                    }
                     if ($mode -eq 'node') {
                         $tmpMix = Join-Path ([IO.Path]::GetTempPath()) ("gc-pc-" + [guid]::NewGuid().ToString('N') + ".json")
                         $bp = 18940; while ($bp -lt 18995 -and (Test-LocalPort $bp)) { $bp++ }
@@ -1015,10 +1494,18 @@ while ($true) {
                             $stmp = "$tmpMix.sub"
                             & $curl -fsSL -m 12 -A 'sing-box/1.14' $nurl -o $stmp 2>$null
                             $sel = if ($subn) { $subn } else { '1' }
-                            $sumRaw = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -SubFile $stmp -Select $sel -MixedOnly 1080 -Out $tmpMix 2>$null) -join ''
+                            $sumRaw = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -SubFile $stmp -Select $sel @wgArgs -MixedOnly 1080 -Out $tmpMix 2>&1) -join ''
+                            $rEc = $LASTEXITCODE
                             Remove-Item -LiteralPath $stmp -Force -ErrorAction SilentlyContinue
+                            if ($rEc -ne 0) { throw $sumRaw }
+                        } elseif ($nurl -match '(?i)\[Interface\]' -and $nurl -match '(?i)\[Peer\]') {
+                            $tmpPri = "$tmpMix.pri"
+                            [IO.File]::WriteAllText($tmpPri, $nurl, (New-Object Text.UTF8Encoding($false)))
+                            $sumRaw = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -SubFile $tmpPri @wgArgs -MixedOnly 1080 -Out $tmpMix 2>&1) -join ''
+                            if ($LASTEXITCODE -ne 0) { throw $sumRaw }
                         } else {
-                            $sumRaw = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -Uri $nurl -MixedOnly 1080 -Out $tmpMix 2>$null) -join ''
+                            $sumRaw = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -Uri $nurl @wgArgs -MixedOnly 1080 -Out $tmpMix 2>&1) -join ''
+                            if ($LASTEXITCODE -ne 0) { throw $sumRaw }
                         }
                         if (-not $sumRaw) { throw '无法解析该节点或订阅链接' }
                         $sp = $sumRaw -split "`t", 3
@@ -1030,17 +1517,41 @@ while ($true) {
                         $testProxy = "127.0.0.1:$bp"
                     } else {
                         $cleanP = ($prt.Trim() -replace '^[A-Za-z0-9]+://', '').TrimEnd('/')
-                        if ($cleanP -match '^(\d{1,5})$') { $testProxy = "127.0.0.1:$($Matches[1])"; $summary = "本机端口 $($Matches[1])" }
-                        elseif ($cleanP -match '^([^:]+):(\d{1,5})$') { $h = $Matches[1]; if ($h -in @('localhost','host.docker.internal')) { $h = '127.0.0.1' }; $testProxy = "${h}:$($Matches[2])"; $summary = $testProxy }
+                        $portSpec = ''
+                        if ($cleanP -match '^(\d{1,5})$') { $testProxy = "127.0.0.1:$($Matches[1])"; $portSpec = "host.docker.internal:$($Matches[1])"; $summary = "本机端口 $($Matches[1])" }
+                        elseif ($cleanP -match '^([^:]+):(\d{1,5})$') { $h = $Matches[1]; $portSpec = "${h}:$($Matches[2])"; if ($h -in @('localhost','host.docker.internal')) { $h = '127.0.0.1' }; $testProxy = "${h}:$($Matches[2])"; $summary = $testProxy }
                         else { throw '端口格式无效' }
+                        if ($wgRaw) {
+                            $tmpMix = Join-Path ([IO.Path]::GetTempPath()) ("gc-pc-" + [guid]::NewGuid().ToString('N') + ".json")
+                            $bp = 18940; while ($bp -lt 18995 -and (Test-LocalPort $bp)) { $bp++ }
+                            $sumRaw = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode port -Port $portSpec @wgArgs -MixedOnly 1080 -Out $tmpMix 2>&1) -join ''
+                            if ($LASTEXITCODE -ne 0 -or -not $sumRaw) { throw $(if ($sumRaw) { $sumRaw } else { '无法生成端口 + WireGuard 链式配置' }) }
+                            $sp = $sumRaw -split "`t", 3
+                            $summary = "$($sp[2]) ($($sp[0]) · $($sp[1]))"
+                            $bName = "goldcage-pc-$PID-" + (Get-Random -Minimum 1000 -Maximum 9999)
+                            $mSrc = ($tmpMix -replace '\\', '/')
+                            docker run -d --rm --name $bName --add-host "host.docker.internal:host-gateway" -p "127.0.0.1:${bp}:1080" -v "${mSrc}:/etc/sing-box/config.json:ro" ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/config.json *> $null
+                            for ($w = 0; $w -lt 25; $w++) { if (Test-LocalPort $bp) { break }; Start-Sleep -Milliseconds 200 }
+                            $testProxy = "127.0.0.1:$bp"
+                        }
                     }
-                    $code = & $curl -s -o NUL -m 9 -w '%{http_code}' --socks5-hostname $testProxy 'https://www.gstatic.com/generate_204' 2>$null
-                    if ($code -ne '204') { throw '隧道连接超时或端口未连通' }
+                    $toSec = if ($wgRaw) { '12' } else { '9' }
+                    $code = & $curl -s -o NUL -m $toSec -w '%{http_code}' --socks5-hostname $testProxy 'https://www.gstatic.com/generate_204' 2>$null
+                    if ($code -ne '204') {
+                        $wgErrMsg = if ($mode -eq 'port') {
+                            'WireGuard 三层隧道握手超时（当前本机代理端口未转发 UDP；部分软件如 Karing 的端口不支持 SOCKS5 UDP，若真机已开 TUN 模式可关闭叠加开关、改在上方「独立节点」里直接生成 WARP，或前置改用 vless/hy2 独立节点）'
+                        } else {
+                            'WireGuard 三层隧道握手超时（请确认前置节点支持 UDP 转发，且海外 WireGuard 地址与密钥正确）'
+                        }
+                        throw $(if ($wgRaw) { $wgErrMsg } else { '隧道连接超时或端口未连通' })
+                    }
+                    $reached = $true
                     $gRaw = (& $curl -fsSL -m 6 --socks5-hostname $testProxy 'https://ipinfo.io/json' 2>$null) -join "`n"
                     if (-not $gRaw) { $gRaw = (& $curl -fsSL -m 6 --socks5-hostname $testProxy 'https://get.geojs.io/v1/ip/geo.json' 2>$null) -join "`n" }
                     $go = $gRaw | ConvertFrom-Json
                     $ip = [string]$go.ip
-                    $cc = (if ($go.country -and $go.country.Length -eq 2) { [string]$go.country } else { [string]$go.country_code }).ToUpperInvariant()
+                    if (-not $go.ip) { throw '没有查到出口 IP 的归属地，请稍后重试' }
+                    $cc = $(if ($go.country -and $go.country.Length -eq 2) { [string]$go.country } else { [string]$go.country_code }).ToUpperInvariant()
                     $tz = [string]$go.timezone
                     $ct = if ($go.city -and $go.region -and $go.city -ne $go.region) { "$($go.city), $($go.region)" } else { [string]$go.city }
                     $unsup = ($cc -in $UnsupportedCountries)
@@ -1050,10 +1561,15 @@ while ($true) {
                         city = $ct; timezone = $tz; lang = $lang; claude_supported = (-not $unsup)
                     }
                 } catch {
-                    Send-JsonResponse $stream '200 OK' @{ ok = $false; reachable = $false; error = $_.Exception.Message }
+                    Send-JsonResponse $stream '200 OK' @{
+                        ok = $false; reachable = $reached
+                        error = $(if ($reached) { "出口可以连通，但读取 IP 信息失败：$($_.Exception.Message)" } else { $_.Exception.Message })
+                    }
                 } finally {
                     if ($bName) { try { docker rm -f $bName *> $null } catch { } }
                     if ($tmpMix) { Remove-Item -LiteralPath $tmpMix -Force -ErrorAction SilentlyContinue }
+                    if ($tmpWg)  { Remove-Item -LiteralPath $tmpWg  -Force -ErrorAction SilentlyContinue }
+                    if ($tmpPri) { Remove-Item -LiteralPath $tmpPri -Force -ErrorAction SilentlyContinue }
                 }
                 $client.Close(); continue
             }
@@ -1139,18 +1655,70 @@ while ($true) {
                     Send-JsonResponse $stream '200 OK' @{ ok = $false; error = (Get-NeedDockerMessage) }
                     $client.Close(); continue
                 }
+                $hasCustomDirs = $false
+                $customDirs = @{}
+                $dirErrs = @{}
+                foreach ($field in @('skills_dir','desktop_dir','downloads_dir','code_dir')) {
+                    if ($jb.PSObject.Properties[$field]) {
+                        $hasCustomDirs = $true
+                        try {
+                            Ensure-DefaultDirIfNeeded ([string]$jb.$field)
+                            $customDirs[$field.ToUpperInvariant()] = ConvertTo-SharedDir ([string]$jb.$field)
+                        } catch { $dirErrs[$field] = $_.Exception.Message }
+                    }
+                }
+                if ($dirErrs.Count -gt 0) {
+                    $firstErr = ($dirErrs.Values | Select-Object -First 1)
+                    Send-JsonResponse $stream '200 OK' @{ ok = $false; error = "映射文件夹无效：$firstErr"; errors = $dirErrs }
+                    $client.Close(); continue
+                }
                 $tArgs = @('-File', $GoldCagePs1, '-Action', 'new-instance', '-Instance', $nm, '-Auto')
-                if (-not $jb.hostrun) { $tArgs += '-PureIsolation' }
+                if (-not $jb.hostrun -and -not $hasCustomDirs) { $tArgs += '-PureIsolation' }
+                $wgNorm = ''
+                if ($jb.wg_url -and ([string]$jb.wg_url).Trim()) {
+                    $tmpWg = Join-Path ([IO.Path]::GetTempPath()) ("gc-crwg-" + [guid]::NewGuid().ToString('N') + ".conf")
+                    [IO.File]::WriteAllText($tmpWg, ([string]$jb.wg_url).Trim(), (New-Object Text.UTF8Encoding($false)))
+                    $wgNorm = ((& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -NormalizeWg -WgFile $tmpWg 2>&1) -join '').Trim()
+                    $wgEc = $LASTEXITCODE
+                    Remove-Item -LiteralPath $tmpWg -Force -ErrorAction SilentlyContinue
+                    if ($wgEc -ne 0 -or -not $wgNorm.StartsWith('wireguard://')) {
+                        Send-JsonResponse $stream '200 OK' @{ ok = $false; error = $(if ($wgNorm) { $wgNorm } else { 'WireGuard 配置格式无效' }) }
+                        $client.Close(); continue
+                    }
+                    $tArgs += @('-Wg', $wgNorm)
+                }
                 if ($jb.mode -eq 'node') {
-                    $tArgs += @('-Node', [string]$jb.node_url)
+                    $nodeVal = [string]$jb.node_url
+                    if ($nodeVal -match '(?i)\[Interface\]' -and $nodeVal -match '(?i)\[Peer\]') {
+                        $tmpPri = Join-Path ([IO.Path]::GetTempPath()) ("gc-crpri-" + [guid]::NewGuid().ToString('N') + ".conf")
+                        [IO.File]::WriteAllText($tmpPri, $nodeVal, (New-Object Text.UTF8Encoding($false)))
+                        $nodeVal = ((& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -NormalizeWg -WgFile $tmpPri 2>&1) -join '').Trim()
+                        $pEc = $LASTEXITCODE
+                        Remove-Item -LiteralPath $tmpPri -Force -ErrorAction SilentlyContinue
+                        if ($pEc -ne 0 -or -not $nodeVal.StartsWith('wireguard://')) {
+                            Send-JsonResponse $stream '200 OK' @{ ok = $false; error = $(if ($nodeVal) { $nodeVal } else { 'WireGuard 节点配置格式无效' }) }
+                            $client.Close(); continue
+                        }
+                    }
+                    $tArgs += @('-Node', $nodeVal)
                     if ($jb.sub_node) { $tArgs += @('-SubNode', [string]$jb.sub_node) }
                 } else {
                     $tArgs += @('-Proxy', [string]$jb.port)
                 }
                 # 名称和备注由新建脚本自己写入，避免两个进程同时改 .env
                 $env:GC_NEW_DISPLAY_NAME = $rawTitle; $env:GC_NEW_NOTE = [string]$jb.note
+                $env:GC_NEW_HOSTRUN = $(if ($jb.hostrun) { '1' } else { '0' })
+                if ($hasCustomDirs) {
+                    $env:GC_NEW_DIRS_SET = '1'
+                    $env:GC_NEW_CODE_DIR = $customDirs['CODE_DIR']
+                    $env:GC_NEW_DESKTOP_DIR = $customDirs['DESKTOP_DIR']
+                    $env:GC_NEW_DOWNLOADS_DIR = $customDirs['DOWNLOADS_DIR']
+                    $env:GC_NEW_SKILLS_DIR = $customDirs['SKILLS_DIR']
+                }
                 $tid = Start-LauncherTask $tArgs
-                $env:GC_NEW_DISPLAY_NAME = $null; $env:GC_NEW_NOTE = $null
+                foreach ($ev in @('GC_NEW_DISPLAY_NAME','GC_NEW_NOTE','GC_NEW_HOSTRUN','GC_NEW_DIRS_SET','GC_NEW_CODE_DIR','GC_NEW_DESKTOP_DIR','GC_NEW_DOWNLOADS_DIR','GC_NEW_SKILLS_DIR')) {
+                    Set-Item -Path "Env:$ev" -Value $null -ErrorAction SilentlyContinue
+                }
                 # 等配置写好再返回，下一次新建才能看到这套占用的标识和端口
                 $ef = Join-Path $Root "instances\$nm\.env"
                 for ($i = 0; $i -lt 60; $i++) {
@@ -1165,13 +1733,38 @@ while ($true) {
             if ($path -eq '/api/update-outlet') {
                 $inst = [string]$jb.instance
                 $ef = if ($inst -eq 'default') { Join-Path $Root '.env' } else { Join-Path $Root "instances\$inst\.env" }
+                $wgNorm = ''
+                if ($jb.wg_url -and ([string]$jb.wg_url).Trim()) {
+                    $tmpWg = Join-Path ([IO.Path]::GetTempPath()) ("gc-upwg-" + [guid]::NewGuid().ToString('N') + ".conf")
+                    [IO.File]::WriteAllText($tmpWg, ([string]$jb.wg_url).Trim(), (New-Object Text.UTF8Encoding($false)))
+                    $wgNorm = ((& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -NormalizeWg -WgFile $tmpWg 2>&1) -join '').Trim()
+                    $wgEc = $LASTEXITCODE
+                    Remove-Item -LiteralPath $tmpWg -Force -ErrorAction SilentlyContinue
+                    if ($wgEc -ne 0 -or -not $wgNorm.StartsWith('wireguard://')) {
+                        Send-JsonResponse $stream '200 OK' @{ ok = $false; error = $(if ($wgNorm) { $wgNorm } else { 'WireGuard 配置格式无效' }) }
+                        $client.Close(); continue
+                    }
+                }
+                $nodeVal = [string]$jb.node_url
+                if ($jb.mode -eq 'node' -and $nodeVal -match '(?i)\[Interface\]' -and $nodeVal -match '(?i)\[Peer\]') {
+                    $tmpPri = Join-Path ([IO.Path]::GetTempPath()) ("gc-uppri-" + [guid]::NewGuid().ToString('N') + ".conf")
+                    [IO.File]::WriteAllText($tmpPri, $nodeVal, (New-Object Text.UTF8Encoding($false)))
+                    $nodeVal = ((& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -NormalizeWg -WgFile $tmpPri 2>&1) -join '').Trim()
+                    $pEc = $LASTEXITCODE
+                    Remove-Item -LiteralPath $tmpPri -Force -ErrorAction SilentlyContinue
+                    if ($pEc -ne 0 -or -not $nodeVal.StartsWith('wireguard://')) {
+                        Send-JsonResponse $stream '200 OK' @{ ok = $false; error = $(if ($nodeVal) { $nodeVal } else { 'WireGuard 节点配置格式无效' }) }
+                        $client.Close(); continue
+                    }
+                }
                 if ($jb.display_name) { Write-EnvKey $ef 'BOX_DISPLAY_NAME' ([string]$jb.display_name).Trim() }
                 Write-EnvKey $ef 'BOX_NOTE' ([string]$jb.note)
-                $outletOf = { $m = Read-EnvMap $ef; @('PROXY_MODE', 'PROXY_PORT', 'PROXY_NODE_URL', 'PROXY_SUB_NODE' | ForEach-Object { [string]$m[$_] }) -join '|' }
+                $outletOf = { $m = Read-EnvMap $ef; @('PROXY_MODE', 'PROXY_PORT', 'PROXY_NODE_URL', 'PROXY_SUB_NODE', 'PROXY_WG_URL' | ForEach-Object { [string]$m[$_] }) -join '|' }
                 $oldOutlet = & $outletOf
+                Write-EnvKey $ef 'PROXY_WG_URL' $wgNorm
                 if ($jb.mode -eq 'node') {
                     Write-EnvKey $ef 'PROXY_MODE' 'node'
-                    Write-EnvKey $ef 'PROXY_NODE_URL' ([string]$jb.node_url)
+                    Write-EnvKey $ef 'PROXY_NODE_URL' $nodeVal
                     Write-EnvKey $ef 'PROXY_SUB_NODE' ([string]$jb.sub_node)
                     Write-EnvKey $ef 'PROXY_URL' ''
                 } else {
@@ -1179,6 +1772,7 @@ while ($true) {
                     Write-EnvKey $ef 'PROXY_PORT' ([string]$jb.port)
                     Write-EnvKey $ef 'PROXY_NODE_URL' ''
                     Write-EnvKey $ef 'PROXY_SUB_NODE' ''
+                    if ($wgNorm) { Write-EnvKey $ef 'PROXY_URL' '' }
                 }
                 $em = Read-EnvMap $ef
                 $sbRel = if ($em['SINGBOX_CONFIG']) { $em['SINGBOX_CONFIG'] } elseif ($inst -eq 'default') { './proxy/sing-box.json' } else { "./instances/$inst/sing-box.json" }
@@ -1200,6 +1794,18 @@ while ($true) {
 
             if ($path -eq '/api/action') {
                 $inst = [string]$jb.instance; $act = [string]$jb.action; $same = [bool]$jb.same_window
+                if ($act -eq 'rebuild') {
+                    if (-not (Test-LocalRebuild $inst)) {
+                        $result = @{ ok = $false; error = '请确认 Docker 已启动，并在创建该环境的安装目录中重建' }
+                    } else {
+                        try {
+                            $tid = Start-LauncherTask @('-File', $GoldCagePs1, '-Action', 'rebuild', '-Instance', $inst, '-Auto')
+                            $result = @{ ok = $true; task_id = $tid }
+                        } catch { $result = @{ ok = $false; error = '无法启动重建任务，请检查目录权限和磁盘空间' } }
+                    }
+                    Send-JsonResponse $stream '200 OK' $result
+                    $client.Close(); continue
+                }
                 $prefix = Get-ProjectPrefix
                 $proj = if ($inst -eq 'default') { $prefix } else { "$prefix-$inst" }
                 $ef = if ($inst -eq 'default') { Join-Path $Root '.env' } else { Join-Path $Root "instances\$inst\.env" }

@@ -980,7 +980,9 @@ else
     case "$1" in
       -C) [ $# -ge 2 ] || { err "-C 后面缺少目录"; exit 1; }; workdir="$2"; shift 2 ;;
       -H) workdir="$HOST_HOME"; shift ;;
-      -d) [ $# -ge 2 ] || { err "-d 后面缺少任务名"; exit 1; }; detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
+      -d) [ $# -ge 2 ] || { err "-d 后面缺少任务名"; exit 1; }
+          case "$2" in -*) err "-d 后面要紧跟任务名，其他选项写在 -d 前面，例如：hostrun -H -d 任务名 命令"; exit 1 ;; esac
+          detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
       -t) tty=1; shift ;;
       -n) stdin_mode=n; shift ;;
       --) shift; break ;;

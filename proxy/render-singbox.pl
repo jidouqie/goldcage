@@ -3,8 +3,10 @@
 # GoldCage 节点链接 / 订阅内容 → sing-box 1.14 纯全局配置生成器（macOS / Linux 原生 Perl，零第三方依赖）
 # 支持：
 #   1) 本机/局域网端口模式：--mode port --port 7890 | 192.168.1.10:7890
-#   2) 独立节点/订阅模式：  --mode node (--uri <链接> | --sub-file <订阅文件>) [--select <序号或关键字>] [--list]
-#   3) 临时测试/构建桥接：  [--mixed-only <监听端口>]（仅开 mixed HTTP+SOCKS5 入站供宿主机探测/docker build 用；默认写纯 tun0 全局模式）
+#   2) 独立节点/订阅模式：  --mode node (--uri <链接或WG配置> | --sub-file <订阅或WG配置文件>) [--select <序号或关键字>] [--list]
+#   3) 叠加三层 WG 落地：   [--wg <wireguard://链接或.conf内容> | --wg-file <WG配置文件>]（经前置代理 UDP 转发至海外 WG，消除 TCP/浏览器延迟差）
+#   4) WG 配置归一化校验：  --normalize-wg (--wg <文本> | --wg-file <文件> | --uri <文本>) → 输出单行 wireguard:// 链接
+#   5) 临时测试/构建桥接：  [--mixed-only <监听端口>]（仅开 mixed HTTP+SOCKS5 入站供宿主机探测/docker build 用；默认写纯 tun0 全局模式）
 use strict;
 use warnings;
 use utf8;
@@ -15,20 +17,24 @@ binmode(STDOUT, ':utf8');
 binmode(STDERR, ':utf8');
 utf8::decode($_) for @ARGV;
 
-my ($mode, $port_spec, $uri_arg, $sub_file, $select, $out_file, $list_only, $mixed_only) =
-   ('node', '', '', '', '', '', 0, 0);
+my ($mode, $port_spec, $uri_arg, $sub_file, $select, $out_file, $list_only, $mixed_only, $wg_arg, $wg_file, $norm_wg) =
+   ('node', '', '', '', '', '', 0, 0, '', '', 0);
 my $tag_salt = 'klma8V2Z';
+my $LAST_WG_ERR = '';
 
 while (@ARGV) {
     my $a = shift @ARGV;
-    if    ($a eq '--mode')       { $mode       = shift(@ARGV) // ''; }
-    elsif ($a eq '--port')       { $port_spec  = shift(@ARGV) // ''; }
-    elsif ($a eq '--uri')        { $uri_arg    = shift(@ARGV) // ''; }
-    elsif ($a eq '--sub-file')   { $sub_file   = shift(@ARGV) // ''; }
-    elsif ($a eq '--select')     { $select     = shift(@ARGV) // ''; }
-    elsif ($a eq '--out')        { $out_file   = shift(@ARGV) // ''; }
-    elsif ($a eq '--list')       { $list_only  = 1; }
-    elsif ($a eq '--mixed-only') { $mixed_only = int(shift(@ARGV) // 1080); }
+    if    ($a eq '--mode')         { $mode       = shift(@ARGV) // ''; }
+    elsif ($a eq '--port')         { $port_spec  = shift(@ARGV) // ''; }
+    elsif ($a eq '--uri')          { $uri_arg    = shift(@ARGV) // ''; }
+    elsif ($a eq '--sub-file')     { $sub_file   = shift(@ARGV) // ''; }
+    elsif ($a eq '--select')       { $select     = shift(@ARGV) // ''; }
+    elsif ($a eq '--out')          { $out_file   = shift(@ARGV) // ''; }
+    elsif ($a eq '--list')         { $list_only  = 1; }
+    elsif ($a eq '--mixed-only')   { $mixed_only = int(shift(@ARGV) // 1080); }
+    elsif ($a eq '--wg')           { $wg_arg     = shift(@ARGV) // ''; }
+    elsif ($a eq '--wg-file')      { $wg_file    = shift(@ARGV) // ''; }
+    elsif ($a eq '--normalize-wg') { $norm_wg    = 1; }
     else { die "未知参数: $a\n"; }
 }
 
@@ -72,6 +78,15 @@ sub is_ip_literal {
     return 0;
 }
 
+sub url_encode {
+    my ($s) = @_;
+    return '' unless defined $s;
+    my $bytes = $s;
+    utf8::encode($bytes);
+    $bytes =~ s/([^A-Za-z0-9_.~-])/sprintf("%%%02X", ord($1))/eg;
+    return $bytes;
+}
+
 sub attach_resolver {
     my ($ob) = @_;
     my $srv = $ob->{server} // '';
@@ -81,6 +96,191 @@ sub attach_resolver {
         $ob->{domain_resolver} = 'bootstrap';
     }
     return $ob;
+}
+
+sub parse_wg_reserved {
+    my ($val) = @_;
+    return undef unless defined $val;
+    if (ref($val) eq 'ARRAY') {
+        return undef unless @$val == 3;
+        my @r = map { int($_) } @$val;
+        return (grep { $_ < 0 || $_ > 255 } @r) ? undef : \@r;
+    }
+    my $s = "$val";
+    $s =~ s/^\s+|\s+$//g;
+    return undef unless length $s;
+    $s =~ s/^\[|\]$//g;
+    if ($s =~ /^\d+\s*,\s*\d+\s*,\s*\d+$/) {
+        my @r = map { int($_) } split /\s*,\s*/, $s;
+        return (grep { $_ < 0 || $_ > 255 } @r) ? undef : \@r;
+    }
+    my $dec = b64_decode_any($s);
+    if (length($dec) == 3) {
+        return [ map { ord(substr($dec, $_, 1)) } (0..2) ];
+    }
+    return undef;
+}
+
+sub normalize_wg_addresses {
+    my (@inputs) = @_;
+    my @out;
+    for my $in (@inputs) {
+        next unless defined $in;
+        my @items = ref($in) eq 'ARRAY' ? @$in : split(/[\s,]+/, "$in");
+        for my $it (@items) {
+            $it =~ s/^\s+|\s+$//g;
+            next unless length $it;
+            if ($it =~ m{^(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?$}) {
+                my ($ip, $plen) = ($1, defined($2) ? int($2) : 32);
+                next if $plen < 1 || $plen > 32;
+                push @out, "$ip/$plen";
+            } elsif ($it =~ /:/ && $it =~ m{^([0-9A-Fa-f:]+)(?:/(\d{1,3}))?$}) {
+                my ($ip, $plen) = ($1, defined($2) ? int($2) : 128);
+                next if $plen < 1 || $plen > 128;
+                push @out, "$ip/$plen";
+            }
+        }
+    }
+    return \@out;
+}
+
+sub is_valid_wg_key {
+    my ($k) = @_;
+    return 0 unless defined $k;
+    $k =~ s/^\s+|\s+$//g;
+    return 0 unless $k =~ m{^[A-Za-z0-9+/=_-]{42,46}$};
+    my $dec = b64_decode_any($k);
+    return length($dec) == 32 ? 1 : 0;
+}
+
+sub build_wg_node {
+    my (%p) = @_;
+    my $raw_host = $p{server} // '';
+    $raw_host =~ s/^\s+|\s+$//g;
+    $raw_host =~ s/^\[|\]$//g;
+    my $port = int($p{port} // 0);
+    my $priv = $p{private_key} // ''; $priv =~ s/^\s+|\s+$//g;
+    my $pub  = $p{public_key}  // ''; $pub  =~ s/^\s+|\s+$//g;
+    my $psk  = $p{pre_shared_key} // ''; $psk =~ s/^\s+|\s+$//g;
+    my $addrs = normalize_wg_addresses($p{address}, $p{ipv6});
+    return (undef, 'WireGuard 配置缺少有效的服务端 Endpoint（地址:端口）') unless length($raw_host) && $port >= 1 && $port <= 65535;
+    return (undef, 'WireGuard 私钥（PrivateKey）缺失或格式无效（应为 32 字节 Base64 密钥）') unless is_valid_wg_key($priv);
+    return (undef, 'WireGuard 服务端公钥（PublicKey）缺失或格式无效（应为 32 字节 Base64 密钥）') unless is_valid_wg_key($pub);
+    return (undef, 'WireGuard 预共享密钥（PresharedKey）格式无效') if length($psk) && !is_valid_wg_key($psk);
+    return (undef, 'WireGuard 配置缺少客户端内网地址（Address / ip，例如 10.7.0.2/32）') unless @$addrs;
+
+    my $is_local = ($raw_host eq '127.0.0.1' || lc($raw_host) eq 'localhost' || lc($raw_host) eq 'host.docker.internal') ? 1 : 0;
+    my $dial_host = ($raw_host eq '127.0.0.1' || lc($raw_host) eq 'localhost') ? 'host.docker.internal' : $raw_host;
+    my $has_v6 = (grep { /:/ } @$addrs) ? 1 : 0;
+    my @allowed = $has_v6 ? ('0.0.0.0/0', '::/0') : ('0.0.0.0/0');
+
+    my $mtu = int($p{mtu} // 0);
+    $mtu = 1280 if $mtu < 1200 || $mtu > 1420;
+    my $ka = int($p{keepalive} // 0);
+    my $res = parse_wg_reserved($p{reserved});
+
+    my %peer = (
+        address     => $dial_host,
+        port        => $port,
+        public_key  => $pub,
+        allowed_ips => \@allowed,
+    );
+    $peer{pre_shared_key} = $psk if length $psk;
+    $peer{reserved} = $res if $res;
+    $peer{persistent_keepalive_interval} = $ka if $ka > 0 && $ka <= 3600;
+
+    my %ep = (
+        type        => 'wireguard',
+        tag         => 'upstream-proxy',
+        mtu         => $mtu,
+        address     => $addrs,
+        private_key => $priv,
+        peers       => [ \%peer ],
+    );
+    if ($dial_host eq 'host.docker.internal') {
+        $ep{domain_resolver} = 'hosts-dns';
+    } elsif (!is_ip_literal($dial_host)) {
+        $ep{domain_resolver} = 'bootstrap';
+    }
+
+    my $hp_disp = ($raw_host =~ /:/) ? "[$raw_host]:$port" : "$raw_host:$port";
+    my $dial_disp = ($dial_host =~ /:/) ? "[$dial_host]:$port" : "$dial_host:$port";
+    my $name = (defined $p{name} && length $p{name}) ? $p{name} : $hp_disp;
+
+    my @qparts = (
+        'address=' . url_encode(join(',', @$addrs)),
+        'publickey=' . url_encode($pub),
+        "mtu=$mtu",
+    );
+    push @qparts, 'presharedkey=' . url_encode($psk) if length $psk;
+    push @qparts, 'reserved=' . join(',', @$res) if $res;
+    push @qparts, "keepalive=$ka" if $ka > 0 && $ka <= 3600;
+    my $canon = 'wireguard://' . url_encode($priv) . '@' . $hp_disp . '?' . join('&', @qparts);
+    $canon .= '#' . url_encode($name) if length($name) && $name ne $hp_disp;
+
+    return ({
+        name          => $name,
+        proto         => 'wireguard',
+        endpoint      => $dial_disp,
+        is_endpoint   => 1,
+        is_local_ep   => $is_local,
+        endpoint_cfg  => \%ep,
+        canonical_uri => $canon,
+    }, '');
+}
+
+sub parse_wg_conf {
+    my ($txt) = @_;
+    return (undef, '') unless defined $txt && $txt =~ /\[Interface\]/i && $txt =~ /\[Peer\]/i;
+    my ($sec, $comment_name) = ('', '');
+    my (%iface, %peer);
+    my $peer_count = 0;
+    for my $raw (split /\r?\n/, $txt) {
+        my $line = $raw;
+        $line =~ s/^\s+|\s+$//g;
+        next unless length $line;
+        if ($line =~ /^[#;]\s*(.+)$/) {
+            my $c = $1;
+            $c =~ s/^\s+|\s+$//g;
+            if (!$sec && !$comment_name && length($c) <= 48 && $c !~ /^(?:generated|wireguard|config|interface|peer)/i) {
+                $comment_name = $c;
+            }
+            next;
+        }
+        $line =~ s/\s+[#;].*$//;
+        if ($line =~ /^\[([A-Za-z0-9_-]+)\]$/) {
+            $sec = lc($1);
+            if ($sec eq 'peer') {
+                $peer_count++;
+                last if $peer_count > 1;
+            }
+            next;
+        }
+        if ($line =~ /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/) {
+            my ($k, $v) = (lc($1), $2);
+            $v =~ s/^\s+|\s+$//g;
+            $v =~ s/^['"]|['"]$//g;
+            if ($sec eq 'interface') {
+                if ($k eq 'address' && exists $iface{address}) { $iface{address} .= ",$v"; }
+                else { $iface{$k} = $v; }
+            } elsif ($sec eq 'peer') {
+                $peer{$k} = $v;
+            }
+        }
+    }
+    my ($host, $port) = parse_host_port($peer{endpoint} // '');
+    return build_wg_node(
+        name           => $comment_name,
+        server         => $host,
+        port           => $port,
+        private_key    => ($iface{privatekey} // $iface{private_key} // ''),
+        address        => ($iface{address} // ''),
+        mtu            => ($iface{mtu} // 0),
+        public_key     => ($peer{publickey} // $peer{public_key} // ''),
+        pre_shared_key => ($peer{presharedkey} // $peer{pre_shared_key} // ''),
+        reserved       => ($peer{reserved} // undef),
+        keepalive      => ($peer{persistentkeepalive} // $peer{persistent_keepalive} // 0),
+    );
 }
 
 sub parse_host_port {
@@ -314,6 +514,31 @@ sub parse_uri {
         return { name => ($frag || "$host:$port"), proto => 'tuic', endpoint => "$host:$port", outbound => \%ob };
     }
 
+    if ($scheme eq 'wireguard' || $scheme eq 'wg') {
+        my ($priv, $hp) = ('', $hier);
+        if ($hier =~ /^(.*)\@([^@]+)$/) {
+            ($priv, $hp) = (url_decode($1), $2);
+        }
+        my ($host, $port) = parse_host_port($hp);
+        my %qlc = map { lc($_) => $q->{$_} } keys %$q;
+        $priv = $qlc{privatekey} // $qlc{private_key} // '' unless length $priv;
+        my ($node, $err) = build_wg_node(
+            name           => $frag,
+            server         => $host,
+            port           => $port,
+            private_key    => $priv,
+            address        => ($qlc{address} // $qlc{ip} // ''),
+            ipv6           => ($qlc{ipv6} // ''),
+            mtu            => ($qlc{mtu} // 0),
+            public_key     => ($qlc{publickey} // $qlc{public_key} // $qlc{peer_public_key} // $qlc{pbk} // ''),
+            pre_shared_key => ($qlc{presharedkey} // $qlc{pre_shared_key} // $qlc{psk} // ''),
+            reserved       => ($qlc{reserved} // undef),
+            keepalive      => ($qlc{keepalive} // $qlc{persistent_keepalive} // $qlc{persistentkeepalive} // 0),
+        );
+        $LAST_WG_ERR = $err if !$node && $err;
+        return $node;
+    }
+
     if ($scheme eq 'socks5' || $scheme eq 'socks' || $scheme eq 'socks5h' || $scheme eq 'http' || $scheme eq 'https') {
         my ($user, $pass, $hp) = ('', '', $hier);
         if ($hier =~ /^(.*)\@([^@]+)$/) {
@@ -351,7 +576,7 @@ sub parse_uri {
 
 # 解析 Clash / Mihomo YAML 订阅里的行内字典节点：- { name: ..., type: ..., server: ..., port: ... }
 sub parse_clash_flow_map {
-    my ($inner) = @_;
+    my ($inner, $res_csv) = @_;
     my %kv;
     # 先抽嵌套小对象（reality-opts / ws-opts / grpc-opts）
     my %nested;
@@ -375,6 +600,7 @@ sub parse_clash_flow_map {
             $kv{$k} = $v;
         }
     }
+    $kv{reserved} = $res_csv if defined $res_csv;
     return clash_hash_to_node(\%kv, \%nested);
 }
 
@@ -454,6 +680,23 @@ sub clash_hash_to_node {
         attach_resolver(\%ob);
         return { name => $name, proto => 'hysteria2', endpoint => "$srv:$prt", outbound => \%ob };
     }
+    if ($t eq 'wireguard') {
+        my ($node, $err) = build_wg_node(
+            name           => $name,
+            server         => $srv,
+            port           => $prt,
+            private_key    => ($kv->{'private-key'} // $kv->{private_key} // ''),
+            address        => ($kv->{ip} // $kv->{address} // ''),
+            ipv6           => ($kv->{ipv6} // ''),
+            mtu            => ($kv->{mtu} // 0),
+            public_key     => ($kv->{'public-key'} // $kv->{public_key} // $kv->{'peer-public-key'} // ''),
+            pre_shared_key => ($kv->{'pre-shared-key'} // $kv->{pre_shared_key} // ''),
+            reserved       => ($kv->{reserved} // undef),
+            keepalive      => ($kv->{'persistent-keepalive'} // $kv->{keepalive} // 0),
+        );
+        $LAST_WG_ERR = $err if !$node && $err;
+        return $node;
+    }
     if ($t eq 'socks5' || $t eq 'http') {
         my %ob = (type => ($t eq 'socks5' ? 'socks' : 'http'), tag => 'upstream-proxy', server => $srv, server_port => $prt);
         $ob{version}  = '5' if $t eq 'socks5';
@@ -471,26 +714,70 @@ sub parse_subscription_text {
     $txt =~ s/\r\n/\n/g;
     my @nodes;
 
-    # 1) 尝试 sing-box JSON（含 outbounds 数组）
+    # 0) 原生 WireGuard .conf 配置文件（含 [Interface] 与 [Peer]）
+    if ($txt =~ /\[Interface\]/i && $txt =~ /\[Peer\]/i) {
+        my ($wgn, $wgerr) = parse_wg_conf($txt);
+        if ($wgn) { push @nodes, $wgn; return \@nodes; }
+        $LAST_WG_ERR = $wgerr if $wgerr;
+    }
+
+    # 1) 尝试 sing-box JSON（含 endpoints 或 outbounds 数组）
     if ($txt =~ /^\s*\{/) {
         my $j = eval { decode_json($txt) };
-        if (ref($j) eq 'HASH' && ref($j->{outbounds}) eq 'ARRAY') {
-            for my $o (@{ $j->{outbounds} }) {
-                next unless ref($o) eq 'HASH';
-                my $t = lc($o->{type} // '');
-                next if !$t || $t =~ /^(direct|block|dns|selector|urltest)$/;
-                next unless $o->{server};
-                my %copy = %$o;
-                my $orig_tag = $copy{tag} // "$copy{server}:" . ($copy{server_port} // '');
-                $copy{tag} = 'upstream-proxy';
-                delete $copy{detour};
-                attach_resolver(\%copy);
-                push @nodes, {
-                    name     => $orig_tag,
-                    proto    => $t,
-                    endpoint => "$copy{server}:" . ($copy{server_port} // 'multi'),
-                    outbound => \%copy,
-                };
+        if (ref($j) eq 'HASH') {
+            if (ref($j->{endpoints}) eq 'ARRAY') {
+                for my $e (@{ $j->{endpoints} }) {
+                    next unless ref($e) eq 'HASH' && lc($e->{type} // '') eq 'wireguard';
+                    my $p0 = (ref($e->{peers}) eq 'ARRAY' && @{ $e->{peers} }) ? $e->{peers}[0] : {};
+                    my ($wgn) = build_wg_node(
+                        name           => ($e->{tag} // ''),
+                        server         => ($p0->{address} // $e->{server} // ''),
+                        port           => ($p0->{port} // $e->{server_port} // 0),
+                        private_key    => ($e->{private_key} // ''),
+                        address        => ($e->{address} // $e->{local_address} // []),
+                        mtu            => ($e->{mtu} // 0),
+                        public_key     => ($p0->{public_key} // $e->{peer_public_key} // ''),
+                        pre_shared_key => ($p0->{pre_shared_key} // $e->{pre_shared_key} // ''),
+                        reserved       => ($p0->{reserved} // $e->{reserved}),
+                        keepalive      => ($p0->{persistent_keepalive_interval} // 0),
+                    );
+                    push @nodes, $wgn if $wgn;
+                }
+            }
+            if (ref($j->{outbounds}) eq 'ARRAY') {
+                for my $o (@{ $j->{outbounds} }) {
+                    next unless ref($o) eq 'HASH';
+                    my $t = lc($o->{type} // '');
+                    next if !$t || $t =~ /^(direct|block|dns|selector|urltest)$/;
+                    if ($t eq 'wireguard') {
+                        my $p0 = (ref($o->{peers}) eq 'ARRAY' && @{ $o->{peers} }) ? $o->{peers}[0] : {};
+                        my ($wgn) = build_wg_node(
+                            name           => ($o->{tag} // ''),
+                            server         => ($o->{server} // $p0->{address} // ''),
+                            port           => ($o->{server_port} // $p0->{port} // 0),
+                            private_key    => ($o->{private_key} // ''),
+                            address        => ($o->{local_address} // $o->{address} // []),
+                            mtu            => ($o->{mtu} // 0),
+                            public_key     => ($o->{peer_public_key} // $p0->{public_key} // ''),
+                            pre_shared_key => ($o->{pre_shared_key} // $p0->{pre_shared_key} // ''),
+                            reserved       => ($o->{reserved} // $p0->{reserved}),
+                        );
+                        push @nodes, $wgn if $wgn;
+                        next;
+                    }
+                    next unless $o->{server};
+                    my %copy = %$o;
+                    my $orig_tag = $copy{tag} // "$copy{server}:" . ($copy{server_port} // '');
+                    $copy{tag} = 'upstream-proxy';
+                    delete $copy{detour};
+                    attach_resolver(\%copy);
+                    push @nodes, {
+                        name     => $orig_tag,
+                        proto    => $t,
+                        endpoint => "$copy{server}:" . ($copy{server_port} // 'multi'),
+                        outbound => \%copy,
+                    };
+                }
             }
             return \@nodes if @nodes;
         }
@@ -499,10 +786,15 @@ sub parse_subscription_text {
     # 2) 若整段是 Base64（不含 :// 且无 proxies:），先解码
     if ($txt !~ m{://} && $txt !~ /^\s*proxies\s*:/m) {
         my $dec = b64_decode_any($txt);
-        if (length($dec) && ($dec =~ m{://} || $dec =~ /proxies\s*:/)) {
+        if (length($dec) && ($dec =~ m{://} || $dec =~ /proxies\s*:/ || ($dec =~ /\[Interface\]/i && $dec =~ /\[Peer\]/i))) {
             utf8::decode($dec);
             $txt = $dec;
             $txt =~ s/\r\n/\n/g;
+            if ($txt =~ /\[Interface\]/i && $txt =~ /\[Peer\]/i) {
+                my ($wgn, $wgerr) = parse_wg_conf($txt);
+                if ($wgn) { push @nodes, $wgn; return \@nodes; }
+                $LAST_WG_ERR = $wgerr if $wgerr;
+            }
         }
     }
 
@@ -524,7 +816,7 @@ sub parse_subscription_text {
         next unless length $trimmed;
         next if $trimmed =~ /^#/;
 
-        if ($trimmed =~ m{^(?:vless|vmess|trojan|ss|hysteria2|hy2|tuic|socks5|socks5h|socks|http|https)://}i) {
+        if ($trimmed =~ m{^(?:vless|vmess|trojan|ss|hysteria2|hy2|tuic|wireguard|wg|socks5|socks5h|socks|http|https)://}i) {
             my $n = parse_uri($trimmed);
             push @nodes, $n if $n;
             next;
@@ -541,7 +833,10 @@ sub parse_subscription_text {
             }
             if ($trimmed =~ /^-\s*\{(.*)\}\s*$/) {
                 $flush_block->();
-                my $n = parse_clash_flow_map($1);
+                my $inner_flow = $1;
+                # 先取出 reserved: [a, b, c]：parse_clash_flow_map 会清掉方括号数组，还会按逗号拆分
+                my ($res_csv) = $inner_flow =~ /reserved\s*:\s*\[\s*(\d+\s*,\s*\d+\s*,\s*\d+)\s*\]/;
+                my $n = parse_clash_flow_map($inner_flow, $res_csv);
                 push @nodes, $n if $n;
                 next;
             }
@@ -573,8 +868,19 @@ sub parse_subscription_text {
     return \@nodes;
 }
 
+sub parse_single_wg_text {
+    my ($raw) = @_;
+    $LAST_WG_ERR = '';
+    my $nodes = parse_subscription_text($raw // '');
+    for my $n (@$nodes) {
+        return $n if ($n->{proto} // '') eq 'wireguard';
+    }
+    my $msg = $LAST_WG_ERR || '未能识别有效的 WireGuard 配置（请粘贴完整的 [Interface]/[Peer] 配置文件内容，或 wireguard:// 链接）';
+    die "$msg\n";
+}
+
 sub build_full_config {
-    my ($outbound, $mixed_port) = @_;
+    my ($chosen_node, $wg_overlay, $mixed_port) = @_;
     my @inbounds;
     if ($mixed_port > 0) {
         push @inbounds, {
@@ -596,22 +902,61 @@ sub build_full_config {
         };
     }
 
+    my @dns_servers = (
+        { tag => 'remote',    type => 'https', server => '1.1.1.1', detour => 'upstream-proxy' },
+        { tag => 'hosts-dns', type => 'hosts' },
+        { tag => 'bootstrap', type => 'https', server => '223.5.5.5' },
+    );
+    my (@outbounds, @endpoints);
+
+    if ($wg_overlay) {
+        if (($chosen_node->{proto} // '') eq 'http') {
+            die "HTTP 代理不支持转发 WireGuard 的 UDP 握手流量，请改用 SOCKS5 混合端口或支持 UDP 的节点（VLESS / Hysteria2 / Trojan / Shadowsocks / TUIC）\n";
+        }
+        if ($wg_overlay->{is_local_ep}) {
+            die "启用「前置代理 + WireGuard」链式落地时，WireGuard 的 Endpoint 必须填海外服务端的真实公网 IP 或域名，不能填 127.0.0.1（若你已在本机做 UDP 端口转发，请关闭前置代理叠加，直接将 WireGuard 作为独立节点导入）\n";
+        }
+        if ($chosen_node->{is_endpoint}) {
+            my %front_ep = %{ $chosen_node->{endpoint_cfg} };
+            $front_ep{tag} = 'front-proxy';
+            push @endpoints, \%front_ep;
+        } else {
+            my %front_ob = %{ $chosen_node->{outbound} };
+            $front_ob{tag} = 'front-proxy';
+            push @outbounds, \%front_ob;
+        }
+
+        my %wg_ep = %{ $wg_overlay->{endpoint_cfg} };
+        my %peer0 = %{ $wg_ep{peers}[0] };
+        $wg_ep{tag}    = 'upstream-proxy';
+        $wg_ep{detour} = 'front-proxy';
+        $wg_ep{mtu}    = 1280 if !$wg_ep{mtu} || $wg_ep{mtu} > 1280;
+        $peer0{persistent_keepalive_interval} ||= 25;
+        $wg_ep{peers} = [ \%peer0 ];
+        if (!is_ip_literal($peer0{address})) {
+            splice(@dns_servers, 1, 0, { tag => 'front-dns', type => 'https', server => '1.1.1.1', detour => 'front-proxy' });
+            $wg_ep{domain_resolver} = 'front-dns';
+        } else {
+            delete $wg_ep{domain_resolver};
+        }
+        push @endpoints, \%wg_ep;
+    } elsif ($chosen_node->{is_endpoint}) {
+        push @endpoints, $chosen_node->{endpoint_cfg};
+    } else {
+        push @outbounds, $chosen_node->{outbound};
+    }
+
     my %cfg = (
         log => { level => 'warn', timestamp => JSON::PP::true },
         dns => {
-            servers => [
-                { tag => 'remote',    type => 'https', server => '1.1.1.1', detour => 'upstream-proxy' },
-                { tag => 'hosts-dns', type => 'hosts' },
-                { tag => 'bootstrap', type => 'https', server => '223.5.5.5' },
-            ],
+            servers    => \@dns_servers,
             rules      => [ { domain => [ 'host.docker.internal' ], server => 'hosts-dns' } ],
             final      => 'remote',
             strategy   => 'ipv4_only',
             optimistic => { enabled => JSON::PP::true, timeout => '1h' },
         },
-        inbounds  => \@inbounds,
-        outbounds => [ $outbound ],
-        route     => {
+        inbounds => \@inbounds,
+        route    => {
             auto_detect_interface   => JSON::PP::true,
             default_mark            => 666,
             default_domain_resolver => 'bootstrap',
@@ -622,7 +967,28 @@ sub build_full_config {
             final => 'upstream-proxy',
         },
     );
+    $cfg{endpoints} = \@endpoints if @endpoints;
+    $cfg{outbounds} = \@outbounds if @outbounds;
     return \%cfg;
+}
+
+$LAST_WG_ERR = '';
+
+if ($norm_wg) {
+    my $raw = '';
+    if (length $wg_file) {
+        open my $fh, '<:raw', $wg_file or die "无法读取 WireGuard 文件 $wg_file: $!\n";
+        local $/; $raw = <$fh>; close $fh; utf8::decode($raw);
+    } elsif (length $wg_arg) {
+        $raw = $wg_arg;
+    } elsif (length $uri_arg) {
+        $raw = $uri_arg;
+    } else {
+        die "请通过 --wg、--wg-file 或 --uri 提供 WireGuard 配置\n";
+    }
+    my $wgn = parse_single_wg_text($raw);
+    print "$wgn->{canonical_uri}\n";
+    exit 0;
 }
 
 my $chosen;
@@ -653,6 +1019,7 @@ if ($mode eq 'port') {
     $chosen = { name => "$host:$port", proto => 'socks5', endpoint => "$host:$port", outbound => \%ob };
 } else {
     my @nodes;
+    $LAST_WG_ERR = '';
     if (length $sub_file) {
         open my $fh, '<:raw', $sub_file or die "无法读取订阅文件 $sub_file: $!\n";
         local $/; my $raw = <$fh>; close $fh;
@@ -664,8 +1031,10 @@ if ($mode eq 'port') {
         die "请提供 --uri 或 --sub-file\n";
     }
 
-    die "未能从输入链接或订阅中解析出任何有效节点（支持 vless / hy2 / hysteria2 / trojan / vmess / ss / tuic / socks5 / Base64 订阅 / Clash YAML / sing-box JSON）\n"
-        unless @nodes;
+    if (!@nodes) {
+        die "$LAST_WG_ERR\n" if $LAST_WG_ERR;
+        die "未能从输入链接或订阅中解析出任何有效节点（支持 vless / hy2 / hysteria2 / trojan / vmess / ss / tuic / wireguard / socks5 / WireGuard .conf / Base64 订阅 / Clash YAML / sing-box JSON）\n";
+    }
 
     if ($list_only) {
         for (my $i = 0; $i < @nodes; $i++) {
@@ -694,16 +1063,31 @@ if ($mode eq 'port') {
     }
 }
 
-my $cfg = build_full_config($chosen->{outbound}, $mixed_only);
+my $wg_overlay;
+if (length $wg_file) {
+    open my $fh, '<:raw', $wg_file or die "无法读取 WireGuard 配置文件 $wg_file: $!\n";
+    local $/; my $raw = <$fh>; close $fh; utf8::decode($raw);
+    $wg_overlay = parse_single_wg_text($raw) if $raw =~ /\S/;
+} elsif (length $wg_arg && $wg_arg =~ /\S/) {
+    $wg_overlay = parse_single_wg_text($wg_arg);
+}
+
+my $cfg = build_full_config($chosen, $wg_overlay, $mixed_only);
 my $json_out = JSON::PP->new->utf8->pretty->canonical->encode($cfg);
 
 if (length $out_file) {
     open my $fh, '>:raw', $out_file or die "无法写入 $out_file: $!\n";
     print $fh $json_out;
     close $fh;
-    my $nm = $chosen->{name} // '';
-    $nm =~ s/[\t\r\n]+/ /g;
-    print "$chosen->{proto}\t$chosen->{endpoint}\t$nm\n";
+    if ($wg_overlay) {
+        my $nm = $wg_overlay->{name} // '';
+        $nm =~ s/[\t\r\n]+/ /g;
+        print "wireguard+$chosen->{proto}\t$wg_overlay->{endpoint} (经 $chosen->{endpoint})\t$nm\n";
+    } else {
+        my $nm = $chosen->{name} // '';
+        $nm =~ s/[\t\r\n]+/ /g;
+        print "$chosen->{proto}\t$chosen->{endpoint}\t$nm\n";
+    }
 } else {
     print $json_out;
 }

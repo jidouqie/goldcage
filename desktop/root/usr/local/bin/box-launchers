@@ -77,6 +77,64 @@ Categories=System;Utility;
 EOF
 cp "$APPS/claude-update.desktop" "$H/Desktop/"
 
+# 检测哪些 Docker 映射目录真实挂载了宿主机文件夹（排除未映射时的 scratch-* 空占位命名卷），
+# 在桌面生成「Shared Folders」快捷方式，并同步到 Thunar / GTK 文件选择框左侧书签栏。
+SHARED_HUB="$H/Shared"
+GTK_DIR="$H/.config/gtk-3.0"
+GTK_BM="$GTK_DIR/bookmarks"
+is_host_mounted() {
+  local mp="$1" src
+  src="$(awk -v m="$mp" '$5 == m { print $4; exit }' /proc/self/mountinfo 2>/dev/null)"
+  [ -n "$src" ] || return 1
+  case "$src" in
+    */scratch-skills/*|*/scratch-desktop/*|*/scratch-downloads/*|*/scratch-code/*) return 1 ;;
+  esac
+  [ -d "$mp" ]
+}
+
+mapped_count=0
+mkdir -p "$SHARED_HUB" "$GTK_DIR"
+tmp_bm="$(mktemp)"
+if [ -f "$GTK_BM" ]; then
+  grep -vE '^file:///(workspace/(code|Desktop|Downloads)|skills|config/Shared)( |$)' "$GTK_BM" > "$tmp_bm" 2>/dev/null || true
+fi
+
+sync_shared_entry() {
+  local mp="$1" link_name="$2" bm_label="$3"
+  if is_host_mounted "$mp"; then
+    ln -sfn "$mp" "$SHARED_HUB/$link_name"
+    printf 'file://%s %s\n' "$mp" "$bm_label" >> "$tmp_bm"
+    mapped_count=$((mapped_count + 1))
+  elif [ -L "$SHARED_HUB/$link_name" ]; then
+    rm -f "$SHARED_HUB/$link_name"
+  fi
+}
+
+sync_shared_entry "/workspace/code"      "Code"      "Code (Host)"
+sync_shared_entry "/workspace/Desktop"   "Desktop"   "Desktop (Host)"
+sync_shared_entry "/workspace/Downloads" "Downloads" "Downloads (Host)"
+sync_shared_entry "/skills"              "Skills"    "Skills (Host)"
+
+if [ "$mapped_count" -gt 0 ]; then
+  mv "$tmp_bm" "$GTK_BM"
+  cat > "$APPS/shared-folders.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Shared Folders
+Comment=Open folders mapped from host computer (Code, Desktop, Downloads, Skills)
+Exec=thunar ${SHARED_HUB}
+Icon=folder-remote
+Terminal=false
+Categories=System;FileManager;Utility;
+EOF
+  cp "$APPS/shared-folders.desktop" "$H/Desktop/"
+else
+  if [ -s "$tmp_bm" ]; then mv "$tmp_bm" "$GTK_BM"; else rm -f "$tmp_bm" "$GTK_BM"; fi
+  rm -f "$APPS/shared-folders.desktop" "$H/Desktop/shared-folders.desktop"
+  # 用户可能自己往里放过文件：只删空目录
+  rmdir "$SHARED_HUB" 2>/dev/null || true
+fi
+
 # arm64 上如果只有 Chromium，把 Claude Code 写给 Chrome 的插件连接配置同步一份给 Chromium
 SRC="$H/.config/google-chrome/NativeMessagingHosts"
 if ! command -v google-chrome-stable >/dev/null && command -v chromium >/dev/null && [ -d "$SRC" ]; then

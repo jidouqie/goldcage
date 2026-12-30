@@ -13,6 +13,11 @@ INSTANCE_SCHEMA="58VWaxV3b"
 # shellcheck source=lib-dirs.sh
 . mac/lib-dirs.sh   # get_env / set_env / setup_dirs，都作用于 $ENV_FILE
 
+# docker compose 里系统环境变量的优先级高于 .env。DATA_DIR 这类通用名字可能是别的软件设的，
+# 会把容器数据写进它的目录，所以 compose.yaml 用到的变量只认 .env。
+export SHELL_DATA_DIR="${DATA_DIR:-${SHELL_DATA_DIR:-}}"
+unset BOX_CITY BOX_COUNTRY BOX_FPS BOX_FULLCOLOR BOX_HOSTNAME BOX_LANG BOX_LOCKED_IP BOX_SCALE BOX_TZ BOX_VIDEO_CRF CODE_DIR DATA_DIR DATA_VOLUME DESKTOP_DIR DESKTOP_IMAGE DESKTOP_PORT DOWNLOADS_DIR LICENSE_KEY MEM_LIMIT PROXY_URL SELKIES_USE_CSS_SCALING SINGBOX_CONFIG SKILLS_DIR UI_TITLE
+
 fail() { echo; echo "✗ $*"; [ -t 0 ] && { echo "按回车关闭"; read -r; }; exit 1; }
 
 # ---------- 署名声明 ----------
@@ -48,7 +53,7 @@ default_configured() {
   local v
   [ -f proxy/sing-box.json ] && return 0
   if [ -f .env ]; then
-    grep -qE '^PROXY_NODE_URL=.' .env && return 0
+    grep -qE '^PROXY_(NODE|WG)_URL=.' .env && return 0
     v="$(grep -E '^DATA_VOLUME=.' .env | tail -n1)"
     [ -n "$v" ] && ! grep -qxF "$v" .env.example 2>/dev/null && return 0
   fi
@@ -94,8 +99,21 @@ write_ports_file() {
   printf 'services:\n  net:\n    ports:\n%s\n' "$entries" > "$tmp" && mv "$tmp" "$file"
 }
 
+# 以前已经被系统的 DATA_DIR 带偏的环境：登录数据就在那个目录里，记进 .env 继续用，不能换成空数据卷
+keep_shell_data_dir() {
+  local cid
+  [ -n "$SHELL_DATA_DIR" ] && [ -z "$(get_env DATA_DIR)" ] || return 0
+  cid="$(project_containers --filter label=com.docker.compose.service=desktop | head -n 1)"
+  [ -n "$cid" ] || return 0
+  [ "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Type}}{{end}}{{end}}' "$cid" 2>/dev/null)" = bind ] || return 0
+  set_env DATA_DIR "$SHELL_DATA_DIR"
+  echo "  ⚠ 这套环境的数据一直存在 ${SHELL_DATA_DIR}（来自系统环境变量 DATA_DIR），已写入 .env 继续使用。" >&2
+  echo "    如果这个目录属于别的软件，请停止环境后把数据移到单独的目录，再修改 .env 里的 DATA_DIR。" >&2
+}
+
 dc() {
   local files=(-f compose.yaml)
+  case "${1:-}" in up|run) keep_shell_data_dir ;; esac
   local ports="${ENV_FILE%.env}compose.ports.yaml"
   [ -f compose.override.yaml ] && files+=(-f compose.override.yaml)
   [ -f compose.custom.yaml ] && files+=(-f compose.custom.yaml)
@@ -387,7 +405,9 @@ instance_proxy_applied_file() {
 }
 
 current_proxy_env_spec() {
-  printf '%s|%s|%s|%s' "$(get_env PROXY_MODE)" "$(get_env PROXY_PORT)" "$(get_env PROXY_NODE_URL)" "$(get_env PROXY_SUB_NODE)"
+  local wg
+  wg="$(get_env PROXY_WG_URL)"
+  printf '%s|%s|%s|%s%s' "$(get_env PROXY_MODE)" "$(get_env PROXY_PORT)" "$(get_env PROXY_NODE_URL)" "$(get_env PROXY_SUB_NODE)" "${wg:+|$wg}"
 }
 
 record_proxy_applied() {
@@ -522,21 +542,82 @@ ask_proxy_port() {
   fi
   set_env PROXY_NODE_URL ""
   set_env PROXY_SUB_NODE ""
+  set_env PROXY_WG_URL ""
   set_env PROXY_URL "http://${host}:${port}"
 }
 
-# 将节点链接或订阅 URL 渲染为 sing-box.json（支持交互选节点与非交互指定 sel）
+# 将 WireGuard 输入（wireguard:// 链接、本地 .conf 文件路径或原始 [Interface]/[Peer] 文本）校验并归一化为单行 wireguard:// URI
+normalize_wg_to_uri() {
+  local raw="$1" cleaned tmp out
+  cleaned="$(printf '%s' "$raw" | sed -E "s/^[[:space:]'\"]+//; s/[[:space:]'\"]+$//")"
+  [ -n "$cleaned" ] || return 1
+  if [[ "$cleaned" != *$'\n'* ]] && [ -f "$cleaned" ]; then
+    out="$(perl proxy/render-singbox.pl --normalize-wg --wg-file "$cleaned" 2>/dev/null)" || return 1
+  else
+    tmp="$(mktemp "${TMPDIR:-/tmp}/gc-wgnorm.XXXXXX")"
+    printf '%s\n' "$raw" >"$tmp"
+    out="$(perl proxy/render-singbox.pl --normalize-wg --wg-file "$tmp" 2>/dev/null)" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+  fi
+  printf '%s' "$out" | tr -d '\r\n'
+}
+
+# 读取交互式粘贴的 WireGuard 配置（支持单行 wireguard://、拖入 .conf 文件路径，或直接多行粘贴 [Interface]...[Peer]...）
+read_wg_interactive_input() {
+  local first line buf has_ep=0 has_pub=0
+  read -r -p "  请粘贴 WireGuard 配置（wireguard:// 链接、拖入 .conf 文件，或直接粘贴 [Interface]/[Peer] 内容）：" first || return 1
+  first="$(printf '%s' "$first" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  [ -n "$first" ] || { WG_INPUT_RAW=""; return 0; }
+  case "$first" in
+    wireguard://*|wg://*)
+      WG_INPUT_RAW="$first"; return 0 ;;
+  esac
+  local unq
+  unq="$(printf '%s' "$first" | sed -E "s/^['\"]//; s/['\"]$//; s/\\\\ / /g")"
+  if [ -f "$unq" ]; then
+    WG_INPUT_RAW="$(cat "$unq")"
+    return 0
+  fi
+  buf="$first"
+  if printf '%s\n' "$first" | grep -qiE '^\[Interface\]|^PrivateKey|^Address|^#'; then
+    echo "  （检测到多行 .conf 配置，请继续粘贴剩余行；粘贴完后按一次回车即可完成读取）"
+    while IFS= read -r -t 2 line || [ -n "${line:-}" ]; do
+      buf="${buf}"$'\n'"${line}"
+      printf '%s\n' "$line" | grep -qiE '^[[:space:]]*Endpoint[[:space:]]*=' && has_ep=1
+      printf '%s\n' "$line" | grep -qiE '^[[:space:]]*PublicKey[[:space:]]*=' && has_pub=1
+    done
+    while [ "$has_ep" = 0 ] || [ "$has_pub" = 0 ]; do
+      IFS= read -r line || break
+      [ -z "$(printf '%s' "$line" | tr -d ' \t\r')" ] && break
+      buf="${buf}"$'\n'"${line}"
+      printf '%s\n' "$line" | grep -qiE '^[[:space:]]*Endpoint[[:space:]]*=' && has_ep=1
+      printf '%s\n' "$line" | grep -qiE '^[[:space:]]*PublicKey[[:space:]]*=' && has_pub=1
+    done
+  fi
+  WG_INPUT_RAW="$buf"
+  return 0
+}
+
+# 将节点链接（或 .conf）或订阅 URL 渲染为 sing-box.json（可选第 5 参数叠加三层 WireGuard 链式落地）
 render_node_url_to_singbox() {
-  local url="$1" sel="$2" sb="$3" interactive="${4:-0}" sub_tmp="" list_out count pick summary
+  local url="$1" sel="$2" sb="$3" interactive="${4:-0}" wg_overlay="${5:-}"
+  local sub_tmp="" wg_tmp="" list_out count pick summary unq
+  local -a wg_args=()
+  NORMALIZED_NODE_URL="$url"
+  if [ -n "$wg_overlay" ]; then
+    wg_tmp="$(mktemp "${TMPDIR:-/tmp}/gc-wg.XXXXXX")"
+    printf '%s\n' "$wg_overlay" >"$wg_tmp"
+    wg_args=(--wg-file "$wg_tmp")
+  fi
   if is_subscription_http_url "$url"; then
     sub_tmp="$(mktemp "${TMPDIR:-/tmp}/gc-sub.XXXXXX")"
     echo "  正在拉取订阅链接..."
     if ! fetch_subscription_to_file "$url" "$sub_tmp"; then
-      rm -f "$sub_tmp"
+      rm -f "$sub_tmp" "$wg_tmp"
       return 1
     fi
     if ! list_out="$(perl proxy/render-singbox.pl --mode node --sub-file "$sub_tmp" --list 2>/dev/null)"; then
-      rm -f "$sub_tmp"
+      rm -f "$sub_tmp" "$wg_tmp"
       return 1
     fi
     count="$(printf '%s\n' "$list_out" | awk 'NF>0{c++} END{print c+0}')"
@@ -547,18 +628,50 @@ render_node_url_to_singbox() {
       sel="${pick:-1}"
     fi
     [ -z "$sel" ] && sel="1"
-    if ! summary="$(perl proxy/render-singbox.pl --mode node --sub-file "$sub_tmp" --select "$sel" --out "$sb")"; then
-      rm -f "$sub_tmp"
+    if ! summary="$(perl proxy/render-singbox.pl --mode node --sub-file "$sub_tmp" --select "$sel" ${wg_args[@]+"${wg_args[@]}"} --out "$sb")"; then
+      rm -f "$sub_tmp" "$wg_tmp"
       return 1
     fi
     rm -f "$sub_tmp"
   else
     sel=""
-    if ! summary="$(perl proxy/render-singbox.pl --mode node --uri "$url" --out "$sb")"; then
+    unq="$(printf '%s' "$url" | sed -E "s/^['\"]//; s/['\"]$//; s/\\\\ / /g")"
+    if [[ "$url" != *$'\n'* ]] && [ -f "$unq" ]; then
+      NORMALIZED_NODE_URL="$(perl proxy/render-singbox.pl --normalize-wg --wg-file "$unq" 2>/dev/null | tr -d '\r\n' || true)"
+      [ -n "$NORMALIZED_NODE_URL" ] || { rm -f "$wg_tmp"; return 1; }
+      url="$NORMALIZED_NODE_URL"
+    elif printf '%s\n' "$url" | grep -qi '\[Interface\]' && printf '%s\n' "$url" | grep -qi '\[Peer\]'; then
+      sub_tmp="$(mktemp "${TMPDIR:-/tmp}/gc-wgpri.XXXXXX")"
+      printf '%s\n' "$url" >"$sub_tmp"
+      NORMALIZED_NODE_URL="$(perl proxy/render-singbox.pl --normalize-wg --wg-file "$sub_tmp" 2>/dev/null | tr -d '\r\n' || true)"
+      rm -f "$sub_tmp"
+      [ -n "$NORMALIZED_NODE_URL" ] || { rm -f "$wg_tmp"; return 1; }
+      url="$NORMALIZED_NODE_URL"
+    fi
+    if ! summary="$(perl proxy/render-singbox.pl --mode node --uri "$url" ${wg_args[@]+"${wg_args[@]}"} --out "$sb")"; then
+      rm -f "$wg_tmp"
       return 1
     fi
   fi
+  rm -f "$wg_tmp"
   SELECTED_SUB_NODE="$sel"
+  RENDERED_NODE_SUMMARY="$(printf '%s' "$summary" | awk -F'\t' '{ printf "%s (%s · %s)", $3, $1, $2 }')"
+  return 0
+}
+
+render_port_to_singbox() {
+  local port_spec="$1" sb="$2" wg_overlay="${3:-}" wg_tmp="" summary
+  local -a wg_args=()
+  if [ -n "$wg_overlay" ]; then
+    wg_tmp="$(mktemp "${TMPDIR:-/tmp}/gc-wg.XXXXXX")"
+    printf '%s\n' "$wg_overlay" >"$wg_tmp"
+    wg_args=(--wg-file "$wg_tmp")
+  fi
+  if ! summary="$(perl proxy/render-singbox.pl --mode port --port "$port_spec" ${wg_args[@]+"${wg_args[@]}"} --out "$sb")"; then
+    rm -f "$wg_tmp"
+    return 1
+  fi
+  rm -f "$wg_tmp"
   RENDERED_NODE_SUMMARY="$(printf '%s' "$summary" | awk -F'\t' '{ printf "%s (%s · %s)", $3, $1, $2 }')"
   return 0
 }
@@ -566,15 +679,17 @@ render_node_url_to_singbox() {
 # 模式 2：询问独立 VPN 节点分享链接或订阅链接（容器内置 sing-box 直连，不依赖本机任何 VPN）
 ask_proxy_node() {
   local sb="$1" preset="${2:-}" link yn tmp_sb code
-  echo "  支持直接粘贴自建 VPN 节点分享链接或订阅链接："
-  echo "  · 单节点链接：vless://  hy2://  hysteria2://  trojan://  vmess://  ss://  tuic://  socks5://"
-  echo "  · 订阅链接：  https://...（支持 Base64 / Clash YAML / sing-box JSON 订阅；多节点可选择）"
+  echo "  支持直接粘贴自建 VPN 节点分享链接、WireGuard 配置或订阅链接："
+  echo "  · 单节点链接：vless://  hy2://  hysteria2://  trojan://  vmess://  ss://  tuic://  wireguard://  socks5://"
+  echo "  · 订阅链接：  https://...（支持 Base64 / Clash YAML / sing-box JSON 订阅；也可拖入本地 .conf 文件）"
   echo "  （导入后由本容器内置 sing-box 100% 全局直连该节点，对本机 VPN 零依赖、零改动）"
   while true; do
     if [ -n "$preset" ]; then
       link="$preset"; preset=""
     else
-      read -r -p "  请粘贴节点链接或订阅链接：" link || fail "没有读到输入，请双击 mac/start.command 运行"
+      WG_INPUT_RAW=""
+      read_wg_interactive_input || fail "没有读到输入，请双击 mac/start.command 运行"
+      link="$WG_INPUT_RAW"
     fi
     link="$(printf '%s' "$link" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
     [ -n "$link" ] || { echo "  ✗ 链接不能为空"; continue; }
@@ -582,11 +697,13 @@ ask_proxy_node() {
     tmp_sb="$(mktemp "${TMPDIR:-/tmp}/gc-sb-cand.XXXXXX")"
     SELECTED_SUB_NODE=""
     RENDERED_NODE_SUMMARY=""
+    NORMALIZED_NODE_URL="$link"
     if ! render_node_url_to_singbox "$link" "" "$tmp_sb" 1; then
       rm -f "$tmp_sb"
-      echo "  ✗ 无法解析该节点或订阅链接，请检查链接是否完整（支持 vless / hy2 / trojan / vmess / ss / tuic / socks5 或订阅 URL）"
+      echo "  ✗ 无法解析该节点或订阅链接，请检查链接是否完整（支持 vless / hy2 / trojan / vmess / ss / tuic / wireguard / socks5 / .conf 或订阅 URL）"
       continue
     fi
+    link="$NORMALIZED_NODE_URL"
     if ! docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1; then
       rm -f "$tmp_sb"
       echo "  ✗ 生成的节点参数未通过 sing-box 校验，请检查链接参数是否正确"
@@ -616,20 +733,87 @@ ask_proxy_node() {
   set_env PROXY_MODE node
   set_env PROXY_NODE_URL "$link"
   set_env PROXY_SUB_NODE "${SELECTED_SUB_NODE:-}"
+  set_env PROXY_WG_URL ""
   set_env PROXY_URL ""
   PROXY_SHOWN="独立节点直连 · ${RENDERED_NODE_SUMMARY}"
 }
 
-# 交互式选择网络出口模式（默认 1 本机代理端口；选 2 或直接粘贴链接则走容器独立节点直连）
+# 模式 3：前置代理（端口或独立跳板节点）+ 海外 WireGuard 三层隧道落地（消除五层代理 TCP 与浏览器延迟不一致特征）
+ask_proxy_wg_chain() {
+  local sb="$1" def_port="${2:-7890}" front_ans front_sb wg_uri tmp_sb code yn
+  front_sb="$(mktemp "${TMPDIR:-/tmp}/gc-sb-front.XXXXXX")"
+  echo
+  echo "  【第 1 步：设置前置代理（负责将 WireGuard 的 UDP 握手与加密流量送到海外）】"
+  echo "    [1] 使用本机 / 局域网代理端口（默认 ${def_port}，需客户端支持 SOCKS5 UDP 转发）"
+  echo "    [2] 使用独立跳板节点或订阅（推荐支持 UDP 的 VLESS / Hysteria2 / Trojan / SS / TUIC）"
+  read -r -p "  请选择前置代理方式 1 或 2（直接回车选 1）：" front_ans || { rm -f "$front_sb"; fail "没有读到输入"; }
+  case "${front_ans:-1}" in
+    2) ask_proxy_node "$front_sb" "" ;;
+    *) ask_proxy_port "$front_sb" "$def_port" ;;
+  esac
+  rm -f "$front_sb"
+
+  echo
+  echo "  【第 2 步：导入海外 WireGuard 服务端配置（三层 IP 隧道落地）】"
+  while true; do
+    WG_INPUT_RAW=""
+    read_wg_interactive_input || fail "没有读到输入"
+    [ -n "${WG_INPUT_RAW:-}" ] || { echo "  ✗ WireGuard 配置不能为空"; continue; }
+    if ! wg_uri="$(normalize_wg_to_uri "$WG_INPUT_RAW")"; then
+      echo "  ✗ WireGuard 配置解析失败：请确认包含有效的 PrivateKey、Address、PublicKey 与海外服务端 Endpoint（IP:端口）"
+      continue
+    fi
+    tmp_sb="$(mktemp "${TMPDIR:-/tmp}/gc-sb-wg.XXXXXX")"
+    if [ "$(get_env PROXY_MODE)" = "node" ]; then
+      if ! render_node_url_to_singbox "$(get_env PROXY_NODE_URL)" "$(get_env PROXY_SUB_NODE)" "$tmp_sb" 0 "$wg_uri"; then
+        rm -f "$tmp_sb"; continue
+      fi
+    else
+      if ! render_port_to_singbox "$(get_env PROXY_PORT)" "$tmp_sb" "$wg_uri"; then
+        rm -f "$tmp_sb"; continue
+      fi
+    fi
+    if ! docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1; then
+      rm -f "$tmp_sb"
+      echo "  ✗ 生成的链式 WireGuard 配置未通过 sing-box 校验"
+      continue
+    fi
+    printf '  正在测试「前置代理 → 海外 WireGuard 三层隧道」%s 连通性...' "$RENDERED_NODE_SUMMARY"
+    code=""
+    if start_singbox_bridge "$tmp_sb"; then
+      code="$(curl -s -o /dev/null -m 12 -w '%{http_code}' --socks5-hostname "127.0.0.1:${BRIDGE_PORT}" https://www.gstatic.com/generate_204 2>/dev/null || true)"
+      stop_singbox_bridge
+    fi
+    if [ "$code" = 204 ]; then
+      echo " 握手成功 ✓（三层隧道已连通）"
+      mv "$tmp_sb" "$sb"
+      chmod 644 "$sb"
+      break
+    fi
+    echo " 握手超时"
+    read -r -p "  未能建立 WireGuard 握手（请确认前置代理支持 UDP 转发，且海外 WG Endpoint/密钥正确）。回车重填，输入 y 仍保存：" yn || { rm -f "$tmp_sb"; fail "没有读到输入"; }
+    case "$yn" in
+      [yY]*) mv "$tmp_sb" "$sb"; chmod 644 "$sb"; break ;;
+      *) rm -f "$tmp_sb" ;;
+    esac
+  done
+
+  set_env PROXY_WG_URL "$wg_uri"
+  set_env PROXY_URL ""
+  PROXY_SHOWN="三层 WireGuard 链式落地 · ${RENDERED_NODE_SUMMARY}"
+}
+
+# 交互式选择网络出口模式（默认 1 本机代理端口；选 2 独立节点直连；选 3 前置代理 + WireGuard 三层落地）
 configure_outlet_interactive() {
   local sb="$1" def_port="${2:-}" mode_ans cur_p
   cur_p="$(get_env PROXY_PORT)"
   [ -z "$def_port" ] && def_port="${cur_p:-7890}"
-  echo "  请选择这套环境的网络出口方式（后期随时可双击 mac/config.command 或改 .env 切换）："
+  echo "  请选择这套环境的网络出口方式（后期随时可双击 mac/config.command 或在面板切换）："
   echo "    [1] 使用本机 / 局域网代理软件的全局端口（默认，直接回车）"
   echo "    [2] 导入独立 VPN 节点链接 / 订阅链接（容器直连，不依赖本机 VPN；多开每套可导不同节点实现 IP 完全隔离）"
+  echo "    [3] 前置代理 + WireGuard 三层隧道落地（经前置代理转发 UDP 到海外 WG，消除 TCP 与浏览器延迟差特征）"
   while true; do
-    read -r -p "  请选择 1 或 2（也可直接粘贴节点/订阅链接）：" mode_ans || fail "没有读到输入，请双击 mac/start.command 运行"
+    read -r -p "  请选择 1、2 或 3（也可直接粘贴节点/订阅链接）：" mode_ans || fail "没有读到输入，请双击 mac/start.command 运行"
     mode_ans="$(printf '%s' "$mode_ans" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
     case "$mode_ans" in
       ""|1)
@@ -638,7 +822,10 @@ configure_outlet_interactive() {
       2)
         ask_proxy_node "$sb" ""
         break ;;
-      vless://*|vmess://*|trojan://*|ss://*|hysteria2://*|hy2://*|tuic://*|socks5://*|socks://*|http://*|https://*)
+      3)
+        ask_proxy_wg_chain "$sb" "$def_port"
+        break ;;
+      vless://*|vmess://*|trojan://*|ss://*|hysteria2://*|hy2://*|tuic://*|wireguard://*|wg://*|socks5://*|socks://*|http://*|https://*)
         ask_proxy_node "$sb" "$mode_ans"
         break ;;
       *)
@@ -646,39 +833,44 @@ configure_outlet_interactive() {
           ask_proxy_port "$sb" "$mode_ans"
           break
         fi
-        echo "  ✗ 请输入 1、2，或直接粘贴节点链接 / 端口号" ;;
+        echo "  ✗ 请输入 1、2、3，或直接粘贴节点链接 / 端口号" ;;
     esac
   done
   record_proxy_applied
   echo "  ✓ 已配置网络出口：${PROXY_SHOWN}"
 }
 
-# 非交互自动配置出口（支持 --node 独立节点/订阅，或 --proxy / 自动扫描本机混合代理端口）
+# 非交互自动配置出口（支持 --node 独立节点/订阅，或 --proxy / 自动扫描本机混合代理端口，以及可选 --wg 叠加三层 WireGuard）
 auto_configure_proxy() {
-  local sb="$1" cand="" ans host port test_host code p sys_ports tmp_sb
+  local sb="$1" cand="" ans host port test_host code p sys_ports tmp_sb wg_uri=""
+  if [ -n "${AUTO_WG:-}" ]; then
+    wg_uri="$(normalize_wg_to_uri "$AUTO_WG")" || fail "无法解析 --wg 指定的 WireGuard 配置（请检查 wireguard:// 链接或 .conf 文件）"
+  fi
   if [ -n "${AUTO_NODE:-}" ]; then
     tmp_sb="$(mktemp "${TMPDIR:-/tmp}/gc-sb-auto.XXXXXX")"
     SELECTED_SUB_NODE=""
     RENDERED_NODE_SUMMARY=""
-    render_node_url_to_singbox "$AUTO_NODE" "${AUTO_SUB_NODE:-}" "$tmp_sb" 0 \
-      || { rm -f "$tmp_sb"; fail "无法解析 --node 指定的节点或订阅链接"; }
+    NORMALIZED_NODE_URL="$AUTO_NODE"
+    render_node_url_to_singbox "$AUTO_NODE" "${AUTO_SUB_NODE:-}" "$tmp_sb" 0 "$wg_uri" \
+      || { rm -f "$tmp_sb"; fail "无法解析 --node / --wg 指定的节点配置"; }
     docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1 \
       || { rm -f "$tmp_sb"; fail "节点配置未通过 sing-box 校验"; }
     code=""
     if start_singbox_bridge "$tmp_sb"; then
-      code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' --socks5-hostname "127.0.0.1:${BRIDGE_PORT}" https://www.gstatic.com/generate_204 2>/dev/null || true)"
+      code="$(curl -s -o /dev/null -m 12 -w '%{http_code}' --socks5-hostname "127.0.0.1:${BRIDGE_PORT}" https://www.gstatic.com/generate_204 2>/dev/null || true)"
       stop_singbox_bridge
     fi
-    [ "$code" = 204 ] || { rm -f "$tmp_sb"; fail "指定的独立 VPN 节点无法连通外网（${RENDERED_NODE_SUMMARY}）"; }
+    [ "$code" = 204 ] || { rm -f "$tmp_sb"; fail "指定的独立节点 / WireGuard 隧道无法连通外网（${RENDERED_NODE_SUMMARY}）"; }
     mv "$tmp_sb" "$sb"
     chmod 644 "$sb"
     set_env PROXY_MODE node
-    set_env PROXY_NODE_URL "$AUTO_NODE"
+    set_env PROXY_NODE_URL "$NORMALIZED_NODE_URL"
     set_env PROXY_SUB_NODE "${SELECTED_SUB_NODE:-}"
+    set_env PROXY_WG_URL "$wg_uri"
     set_env PROXY_URL ""
     record_proxy_applied
-    PROXY_SHOWN="独立节点直连 · ${RENDERED_NODE_SUMMARY}"
-    echo "  ✓ 已自动导入并验证独立 VPN 节点：${PROXY_SHOWN}"
+    PROXY_SHOWN="独立节点${wg_uri:+ + WireGuard 三层落地} · ${RENDERED_NODE_SUMMARY}"
+    echo "  ✓ 已自动导入并验证出口隧道：${PROXY_SHOWN}"
     return 0
   fi
 
@@ -711,25 +903,45 @@ auto_configure_proxy() {
     [ -n "$cand" ] || fail "自动探测未找到可用的本机代理端口。请开启代理软件，或传入独立节点链接重跑：./mac/start.command --auto --node \"<节点或订阅链接>\""
   fi
 
-  perl proxy/render-singbox.pl --mode port --port "${host}:${port}" --out "$sb" >/dev/null || fail "生成 sing-box 配置失败"
+  if [ -n "$wg_uri" ]; then
+    tmp_sb="$(mktemp "${TMPDIR:-/tmp}/gc-sb-autowg.XXXXXX")"
+    render_port_to_singbox "${host}:${port}" "$tmp_sb" "$wg_uri" || { rm -f "$tmp_sb"; fail "生成端口 + WireGuard 链式配置失败"; }
+    docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1 \
+      || { rm -f "$tmp_sb"; fail "链式 WireGuard 配置未通过 sing-box 校验"; }
+    code=""
+    if start_singbox_bridge "$tmp_sb"; then
+      code="$(curl -s -o /dev/null -m 12 -w '%{http_code}' --socks5-hostname "127.0.0.1:${BRIDGE_PORT}" https://www.gstatic.com/generate_204 2>/dev/null || true)"
+      stop_singbox_bridge
+    fi
+    [ "$code" = 204 ] || { rm -f "$tmp_sb"; fail "经代理端口 ${port} 转发 WireGuard UDP 握手超时（请确认代理软件支持 SOCKS5 UDP 且海外 WG 服务端正常）"; }
+    mv "$tmp_sb" "$sb"
+    chmod 644 "$sb"
+  else
+    perl proxy/render-singbox.pl --mode port --port "${host}:${port}" --out "$sb" >/dev/null || fail "生成 sing-box 配置失败"
+  fi
   set_env PROXY_MODE port
   if [ "$host" = host.docker.internal ]; then
     set_env PROXY_PORT "$port"
-    PROXY_SHOWN="本机端口 ${port}"
+    PROXY_SHOWN="本机端口 ${port}${wg_uri:+ + WireGuard 三层落地}"
   else
     set_env PROXY_PORT "${host}:${port}"
-    PROXY_SHOWN="${host}:${port}"
+    PROXY_SHOWN="${host}:${port}${wg_uri:+ + WireGuard 三层落地}"
   fi
   set_env PROXY_NODE_URL ""
   set_env PROXY_SUB_NODE ""
-  set_env PROXY_URL "http://${host}:${port}"
+  set_env PROXY_WG_URL "$wg_uri"
+  if [ -n "$wg_uri" ]; then
+    set_env PROXY_URL ""
+  else
+    set_env PROXY_URL "http://${host}:${port}"
+  fi
   record_proxy_applied
   echo "  ✓ 已自动探测并配置上游代理：${PROXY_SHOWN}"
 }
 
-# 检测用户是否手动编辑了 .env 中的 PROXY_MODE / PROXY_PORT / PROXY_NODE_URL / PROXY_SUB_NODE；若有改动自动重新生成 sing-box.json 并热重启网关
+# 检测用户是否手动编辑了 .env 中的 PROXY_MODE / PROXY_PORT / PROXY_NODE_URL / PROXY_SUB_NODE / PROXY_WG_URL；若有改动自动重新生成 sing-box.json 并热重启网关
 sync_outlet_from_env() {
-  local sb mode port_val node_val sub_val applied_file cur_spec old_spec tmp_sb host prt
+  local sb mode port_val node_val sub_val wg_val wg_uri="" applied_file cur_spec old_spec tmp_sb host prt
   sb="$(instance_singbox_path)"
   mode="$(get_env PROXY_MODE)"
   [ -z "$mode" ] && return 0
@@ -739,6 +951,14 @@ sync_outlet_from_env() {
     return 0
   fi
 
+  wg_val="$(get_env PROXY_WG_URL)"
+  if [ -n "$wg_val" ]; then
+    wg_uri="$(normalize_wg_to_uri "$wg_val")" || fail ".env 中 PROXY_WG_URL 格式无效，请填入有效的 wireguard:// 链接或 .conf 文件路径"
+    if [ "$wg_uri" != "$wg_val" ]; then
+      set_env PROXY_WG_URL "$wg_uri"
+    fi
+  fi
+
   applied_file="$(instance_proxy_applied_file)"
   cur_spec="$(current_proxy_env_spec)"
   old_spec="$(cat "$applied_file" 2>/dev/null || true)"
@@ -746,7 +966,7 @@ sync_outlet_from_env() {
     return 0
   fi
   # 兼容升级前已有 sing-box.json 但尚无 .proxy-applied 的老实例：若用户在 .env 未填节点链接且模式为默认 port，仅补记快照不覆盖
-  if [ -f "$sb" ] && [ ! -f "$applied_file" ] && [ "$mode" = "port" ] && [ -z "$(get_env PROXY_NODE_URL)" ]; then
+  if [ -f "$sb" ] && [ ! -f "$applied_file" ] && [ "$mode" = "port" ] && [ -z "$(get_env PROXY_NODE_URL)" ] && [ -z "$wg_uri" ]; then
     local exist_port
     exist_port="$(sed -nE '/"outbounds"/,/\}/ s/.*"server_port"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' "$sb" | head -n1)"
     port_val="$(get_env PROXY_PORT)"
@@ -762,26 +982,43 @@ sync_outlet_from_env() {
     sub_val="$(get_env PROXY_SUB_NODE)"
     [ -n "$node_val" ] || fail ".env 中设置了 PROXY_MODE=node，但 PROXY_NODE_URL 为空；请填入节点/订阅链接或运行 mac/config.command"
     tmp_sb="$(mktemp "${TMPDIR:-/tmp}/gc-sb-sync.XXXXXX")"
-    render_node_url_to_singbox "$node_val" "$sub_val" "$tmp_sb" 0 \
-      || { rm -f "$tmp_sb"; fail "无法解析 .env 中的 PROXY_NODE_URL，请检查链接格式"; }
+    NORMALIZED_NODE_URL="$node_val"
+    render_node_url_to_singbox "$node_val" "$sub_val" "$tmp_sb" 0 "$wg_uri" \
+      || { rm -f "$tmp_sb"; fail "无法解析 .env 中的 PROXY_NODE_URL / PROXY_WG_URL，请检查链接格式"; }
+    if [ "$NORMALIZED_NODE_URL" != "$node_val" ]; then
+      set_env PROXY_NODE_URL "$NORMALIZED_NODE_URL"
+    fi
     docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1 \
-      || { rm -f "$tmp_sb"; fail ".env 中 PROXY_NODE_URL 生成的配置未通过 sing-box 校验"; }
+      || { rm -f "$tmp_sb"; fail ".env 中生成的配置未通过 sing-box 校验"; }
     mkdir -p "$(dirname "$sb")"
     mv "$tmp_sb" "$sb"
     chmod 644 "$sb"
     set_env PROXY_URL ""
     record_proxy_applied
-    echo "  ↻ 已根据 .env 中的 PROXY_NODE_URL 自动更新 sing-box 节点配置：${RENDERED_NODE_SUMMARY}"
+    echo "  ↻ 已根据 .env 自动更新 sing-box 节点配置：${RENDERED_NODE_SUMMARY}"
   elif [ "$mode" = "port" ]; then
     port_val="$(get_env PROXY_PORT)"; port_val="${port_val:-7890}"
     mkdir -p "$(dirname "$sb")"
-    perl proxy/render-singbox.pl --mode port --port "$port_val" --out "$sb" >/dev/null \
-      || fail ".env 中 PROXY_PORT 格式无效：$port_val"
-    if [[ "$port_val" =~ ^[0-9]+$ ]]; then host="host.docker.internal"; prt="$port_val"
-    else host="${port_val%%:*}"; prt="${port_val##*:}"; [ "$host" = "127.0.0.1" ] || [ "$host" = "localhost" ] && host="host.docker.internal"; fi
-    set_env PROXY_URL "http://${host}:${prt}"
-    record_proxy_applied
-    echo "  ↻ 已根据 .env 中的 PROXY_PORT 自动更新代理端口配置：${port_val}"
+    if [ -n "$wg_uri" ]; then
+      tmp_sb="$(mktemp "${TMPDIR:-/tmp}/gc-sb-syncp.XXXXXX")"
+      render_port_to_singbox "$port_val" "$tmp_sb" "$wg_uri" \
+        || { rm -f "$tmp_sb"; fail ".env 中 PROXY_PORT / PROXY_WG_URL 配置无效"; }
+      docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1 \
+        || { rm -f "$tmp_sb"; fail ".env 中生成的 WireGuard 链式配置未通过 sing-box 校验"; }
+      mv "$tmp_sb" "$sb"
+      chmod 644 "$sb"
+      set_env PROXY_URL ""
+      record_proxy_applied
+      echo "  ↻ 已根据 .env 自动更新端口 + WireGuard 三层配置：${RENDERED_NODE_SUMMARY}"
+    else
+      perl proxy/render-singbox.pl --mode port --port "$port_val" --out "$sb" >/dev/null \
+        || fail ".env 中 PROXY_PORT 格式无效：$port_val"
+      if [[ "$port_val" =~ ^[0-9]+$ ]]; then host="host.docker.internal"; prt="$port_val"
+      else host="${port_val%%:*}"; prt="${port_val##*:}"; [ "$host" = "127.0.0.1" ] || [ "$host" = "localhost" ] && host="host.docker.internal"; fi
+      set_env PROXY_URL "http://${host}:${prt}"
+      record_proxy_applied
+      echo "  ↻ 已根据 .env 中的 PROXY_PORT 自动更新代理端口配置：${port_val}"
+    fi
   fi
 
   if [ -n "$(dc ps -q net 2>/dev/null)" ]; then
@@ -805,11 +1042,12 @@ verify_net_killswitch() {
 
 # 构建镜像：在独立节点模式（宿主机无本机 VPN）下自动拉起临时 sing-box 构建桥接容器加速下载，构建完立即销毁
 dc_build_with_outlet() {
-  local mode p_url sb rc
+  local mode p_url wg_url sb rc
   mode="$(get_env PROXY_MODE)"
   p_url="$(get_env PROXY_URL)"
+  wg_url="$(get_env PROXY_WG_URL)"
   sb="$(instance_singbox_path)"
-  if [ "$mode" != "node" ] && [ "$mode" != "custom" ] && [ -n "$p_url" ]; then
+  if [ "$mode" != "node" ] && [ "$mode" != "custom" ] && [ -z "$wg_url" ] && [ -n "$p_url" ]; then
     dc build "$@"
     return $?
   fi
@@ -844,8 +1082,8 @@ first_run_default() {
     chmod 600 .env
   fi
   if [ ! -f proxy/sing-box.json ] && [ -f proxy/sing-box.json.example ]; then
-    # 如果用户在首次启动前就已经手工在 .env 填好了 PROXY_MODE=node + PROXY_NODE_URL，直接按 .env 生成
-    if [ "$(get_env PROXY_MODE)" = "node" ] && [ -n "$(get_env PROXY_NODE_URL)" ]; then
+    # 如果用户在首次启动前就已经手工在 .env 填好了 PROXY_NODE_URL 或 PROXY_WG_URL，直接按 .env 生成
+    if { [ "$(get_env PROXY_MODE)" = "node" ] && [ -n "$(get_env PROXY_NODE_URL)" ]; } || [ -n "$(get_env PROXY_WG_URL)" ]; then
       sync_outlet_from_env
     else
       local tmp; tmp="$(mktemp)"
@@ -862,17 +1100,18 @@ first_run_default() {
       mv "$tmp" proxy/sing-box.json
       record_proxy_applied
     fi
-  elif [ "${AUTO_DEPLOY:-0}" = "1" ] && { [ -n "${AUTO_PROXY:-}" ] || [ -n "${AUTO_NODE:-}" ]; } && [ -f proxy/sing-box.json ]; then
+  elif [ "${AUTO_DEPLOY:-0}" = "1" ] && { [ -n "${AUTO_PROXY:-}" ] || [ -n "${AUTO_NODE:-}" ] || [ -n "${AUTO_WG:-}" ]; } && [ -f proxy/sing-box.json ]; then
     auto_configure_proxy "proxy/sing-box.json"
   fi
   ENV_FILE="$saved_env"
 }
 
-# 读取当前实例 sing-box.json 的上游 SOCKS5 地址（仅当出站类型为 socks 且无账密时可用；独立节点模式返回失败由桥接器接管）
+# 读取当前实例 sing-box.json 的上游 SOCKS5 地址（仅当纯出站类型为 socks、无账密且未叠加 WireGuard endpoints 时可用；否则由桥接器接管）
 instance_proxy_addr() {
   local sb ob_type host port has_user
   sb="$(instance_singbox_path)"
   [ -f "$sb" ] || return 1
+  grep -q '"endpoints"' "$sb" 2>/dev/null && return 1
   ob_type="$(sed -nE '/"outbounds"/,/\}/ s/.*"type"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "$sb" | head -n1)"
   [ "$ob_type" = "socks" ] || return 1
   has_user="$(sed -nE '/"outbounds"/,/\}/ s/.*"username"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$sb" | head -n1)"
@@ -1409,6 +1648,30 @@ open_desktop() {
 }
 
 # 自动完成容器到这台 Mac 的免密 SSH 公钥授权与 hostrun 配置（默认开启，已打通时快速跳过）
+# 互通关闭后收回授权：先从本机 authorized_keys 删掉这套环境的公钥，再删容器里的私钥。
+# 其余配置保留，重新打开互通时会生成新密钥并沿用原来的选项。
+revoke_hostrun() {
+  local key_path blob ak="$HOME/.ssh/authorized_keys" tmp
+  key_path='a=host; e=/config/.config/claude-vm-hostrun/env; [ ! -f "$e" ] || a="$(. "$e" >/dev/null 2>&1; printf %s "${HOST_ALIAS:-host}")"; k="/config/.ssh/id_$a"'
+  blob="$(dc exec -T -u abc desktop bash -c "$key_path"'; [ ! -f "$k" ] || ssh-keygen -y -P "" -f "$k"' </dev/null 2>/dev/null | awk '$1 ~ /^ssh-/ { print $2; exit }')" || true
+  [ -n "$blob" ] || return 0
+  # 只删带 hostrun: 标记的行，不碰用户自己的公钥
+  if grep -F -- "$blob" "$ak" 2>/dev/null | grep -q 'hostrun:'; then
+    if ! { tmp="$(mktemp)" \
+           && awk -v b="$blob" '{ hit=0; for (i=1; i<=NF; i++) if ($i == b) hit=1; if (hit && /hostrun:/) next; print }' "$ak" >"$tmp" \
+           && cat "$tmp" >"$ak"; }; then
+      echo "  ! 没能从 ${ak} 删除这套环境的公钥，请手动删除含 hostrun:${INSTANCE} 的那一行"
+    fi
+    rm -f "${tmp:-}"
+  fi
+  if dc exec -T -u abc desktop bash -c "$key_path"'; rm -f "$k" "$k.pub"' </dev/null >/dev/null 2>&1; then
+    echo "  ✓ 宿主机互通已关闭，容器的 SSH 授权已收回"
+  else
+    echo "  ! 没能删除容器里的 SSH 密钥，请重启这套环境再试一次"
+  fi
+  return 0
+}
+
 # 用法：ensure_hostrun [--force] [--keychain on|off]
 # shellcheck disable=SC2120
 ensure_hostrun() {
@@ -1423,6 +1686,7 @@ ensure_hostrun() {
 
   hr="$(get_env HOSTRUN_ENABLED)"
   if [ "$hr" = "0" ] && [ "$force" -eq 0 ]; then
+    revoke_hostrun
     return 0
   fi
 
@@ -1510,7 +1774,7 @@ write_settings() {
   if awk -F= -v backup="$backup" '
     FILENAME == ARGV[1] {
       k=$1; sub(/^!/, "", k)
-      if (k !~ /^(MEM_LIMIT|BOX_SCALE|BOX_FULLCOLOR|SKILLS_DIR|DESKTOP_DIR|DOWNLOADS_DIR|CODE_DIR|DESKTOP_PORT|BOX_EXTRA_PORTS|BOX_DIRS_SET)$/) next
+      if (k !~ /^(MEM_LIMIT|BOX_SCALE|BOX_FULLCOLOR|HOSTRUN_ENABLED|SKILLS_DIR|DESKTOP_DIR|DOWNLOADS_DIR|CODE_DIR|DESKTOP_PORT|BOX_EXTRA_PORTS|BOX_DIRS_SET)$/) next
       if (!(k in changes)) keys[++n]=k
       changes[k]=$0
       next
@@ -1812,17 +2076,102 @@ remove_desktop_app() {
   return 0
 }
 
-# 在本机 /Applications/GoldCage.app（无写权限时退回 ~/Applications/GoldCage.app）安装启动器应用。
-# 它是 osacompile（macOS 自带）生成的常驻小程序：运行时程序坞里有图标，可以右键固定；点图标回到启动器窗口。
-# 窗口本身由 Chrome 打开，不能让应用打开窗口后就退出，否则程序坞里只有 Chrome 的图标。
+# 在本机 /Applications/GoldCage.app（无写权限时退回 ~/Applications/GoldCage.app）安装原生独立应用。
+# 优先用系统自带 clang 编译原生 AppKit + WKWebView 应用（独立进程、独立菜单栏、独立程序坞与 Cmd+Tab 图标，不再套用 Chrome 窗口）；
+# 仅在极少数未安装命令行编译器的机器上自动回退为 osacompile 常驻小程序 + Chrome 应用窗口。
+# 没装命令行工具时 /usr/bin/clang 只是占位程序，一运行就弹安装窗口，所以先看工具目录在不在
+have_clang() {
+  local dir
+  [ -x /usr/bin/clang ] && dir="$(xcode-select -p 2>/dev/null)" && [ -d "$dir" ]
+}
+
+build_native_goldcage_app() {
+  local dest="$1" repo="$2" icon_src="$3" src="launcher/macos-app.m" tmp app bin ver
+  [ -f "$src" ] && have_clang || return 1
+  tmp="$(mktemp -d)" || return 1
+  app="$tmp/GoldCage.app"
+  bin="$app/Contents/MacOS/GoldCage"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" || { rm -rf "$tmp"; return 1; }
+
+  if ! /usr/bin/clang -O2 -fobjc-arc -mmacosx-version-min=12.0 \
+         -framework Cocoa -framework WebKit "$src" -o "$bin" >/dev/null 2>&1; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  chmod 755 "$bin"
+
+  ver="$(tr -d ' \r\n' < VERSION 2>/dev/null)"
+  ver="${ver:-1.1.0}"
+  cat > "$app/Contents/Info.plist" <<EOS
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>GoldCage</string>
+  <key>CFBundleDisplayName</key><string>GoldCage</string>
+  <key>CFBundleIdentifier</key><string>local.goldcage.manager</string>
+  <key>CFBundleExecutable</key><string>GoldCage</string>
+  <key>CFBundleIconFile</key><string>GoldCage</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${ver}</string>
+  <key>CFBundleVersion</key><string>4</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+    <key>NSExceptionDomains</key>
+    <dict>
+      <key>127.0.0.1</key>
+      <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+      <key>localhost</key>
+      <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+    </dict>
+  </dict>
+</dict>
+</plist>
+EOS
+
+  printf '%s\n' "$repo" > "$app/Contents/Resources/repo-path"
+  printf '%s\n' "$4" > "$app/Contents/Resources/build-stamp"
+  sips -z 512 512 "$icon_src" --out "$tmp/icon.png" >/dev/null 2>&1 \
+    && sips -s format icns "$tmp/icon.png" --out "$app/Contents/Resources/GoldCage.icns" >/dev/null 2>&1 || true
+
+  # 若旧版 osacompile 生成的 applet 仍在后台占着程序坞图标，先温和退出旧进程再替换为本机生成的免签名原生应用
+  local old_pid
+  old_pid="$(ps -axo pid=,command= | awk -v c="$dest/Contents/MacOS/applet" '{p=$1; sub(/^ *[0-9]+ /,""); if ($0==c) print p}')"
+  [ -z "$old_pid" ] || kill $old_pid 2>/dev/null || true
+
+  rm -rf "$dest"
+  if ! mv "$app" "$dest"; then rm -rf "$tmp"; return 1; fi
+  rm -rf "$tmp"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest" >/dev/null 2>&1 || true
+  return 0
+}
+
 install_goldcage_app() {
-  local apps_dir="/Applications" app want
+  local apps_dir="/Applications" app icon_src src_hash stamp want
   if [ ! -w "$apps_dir" ]; then
     apps_dir="$HOME/Applications"
     mkdir -p "$apps_dir" 2>/dev/null || return 0
   fi
   app="$apps_dir/GoldCage.app"
   GOLDCAGE_APP_PATH="$app"
+  icon_src="desktop/root/usr/share/selkies/web/icon-512.png"
+  [ -f "$icon_src" ] || icon_src="docs/assets/apple-touch-icon.png"
+
+  if [ -f "launcher/macos-app.m" ] && have_clang; then
+    src_hash="$(shasum -a 256 launcher/macos-app.m 2>/dev/null | cut -d' ' -f1)"
+    stamp="native-v1|${src_hash}|${PWD}"
+    if [ -x "$app/Contents/MacOS/GoldCage" ] && [ "$(cat "$app/Contents/Resources/build-stamp" 2>/dev/null)" = "$stamp" ]; then
+      return 0
+    fi
+    if build_native_goldcage_app "$app" "$PWD" "$icon_src" "$stamp"; then
+      echo "  ✓ 已安装原生独立应用：${app}（启动台 / 程序坞 / Spotlight 直接打开 GoldCage 原生控制面板）"
+      return 0
+    fi
+  fi
+
   want="$(printf '%s\n' \
     '#!/bin/bash' \
     '# app-rev 3' \
@@ -1836,7 +2185,7 @@ install_goldcage_app() {
     return 0
   fi
 
-  build_dock_app "$app" local.goldcage.manager GoldCage "$want" desktop/root/usr/share/selkies/web/icon-512.png || return 0
+  build_dock_app "$app" local.goldcage.manager GoldCage "$want" "$icon_src" || return 0
   echo "  ✓ 已在本机安装应用：${app}（启动台 / 程序坞 / Spotlight 直接打开 GoldCage 独立窗口操作 Claude）"
   return 0
 }

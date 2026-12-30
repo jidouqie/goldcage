@@ -78,6 +78,7 @@ prepare_config() {
       inb && /^    [{]/ { tun = 0 }
       inb && /^      "/ { key = $2; if (key == "type") { tun = ($4 == "tun"); if (tun) typeAt = NR } }
       /^      "server": "[0-9.]+"/ { used[$4 "/32"] = 1 }
+      !inb && /^          "address": "[0-9.]+"/ { used[$4 "/32"] = 1 }
       inb && tun && (key == "address" || key == "route_exclude_address") {
         v = ($0 ~ /^        "/) ? $2 : $4
         if (key == "route_exclude_address" && !exAt) exAt = NR

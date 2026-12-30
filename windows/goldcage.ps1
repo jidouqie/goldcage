@@ -18,15 +18,22 @@ param(
     [string]$Proxy = '',
     [string]$Node = '',
     [string]$SubNode = '',
+    [string]$Wg = '',
     [switch]$PureIsolation,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$PassArgs = @()
 )
 
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+# docker compose 里系统环境变量的优先级高于 .env。DATA_DIR 这类通用名字可能是别的软件设的，
+# 会把容器数据写进它的目录，所以 compose.yaml 用到的变量只认 .env。
+$ShellDataDir = $env:DATA_DIR
+foreach ($k in ('BOX_CITY BOX_COUNTRY BOX_FPS BOX_FULLCOLOR BOX_HOSTNAME BOX_LANG BOX_LOCKED_IP BOX_SCALE BOX_TZ BOX_VIDEO_CRF CODE_DIR DATA_DIR DATA_VOLUME DESKTOP_DIR DESKTOP_IMAGE DESKTOP_PORT DOWNLOADS_DIR LICENSE_KEY MEM_LIMIT PROXY_URL SELKIES_USE_CSS_SCALING SINGBOX_CONFIG SKILLS_DIR UI_TITLE' -split ' ')) {
+    Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue
+}
 $CallerPwd = (Get-Location).Path
 $Root = Split-Path -Parent $PSScriptRoot
-Set-Location $Root
+Set-Location -LiteralPath $Root
 $script:CurrentInstance = 'default'
 $script:ProjectName = 'goldcage'
 $DefaultProject = $script:ProjectName
@@ -43,7 +50,7 @@ function Test-DefaultConfigured {
     $de = Join-Path $Root '.env'; $tp = Join-Path $Root '.env.example'
     if (Test-Path -LiteralPath $de) {
         $lines = @(Get-Content -LiteralPath $de -Encoding UTF8)
-        if (@($lines | Where-Object { $_ -match '^PROXY_NODE_URL=.' }).Count -gt 0) { return $true }
+        if (@($lines | Where-Object { $_ -match '^PROXY_(NODE|WG)_URL=.' }).Count -gt 0) { return $true }
         $vol = $lines | Where-Object { $_ -match '^DATA_VOLUME=.' } | Select-Object -Last 1
         if ($vol -and (Test-Path -LiteralPath $tp) -and @(Get-Content -LiteralPath $tp -Encoding UTF8) -notcontains $vol) { return $true }
     }
@@ -146,7 +153,20 @@ function Update-PortsFile([string]$Path) {
     } else { [IO.File]::Delete($Path) }
 }
 
+# 以前已经被系统的 DATA_DIR 带偏的环境：登录数据就在那个目录里，记进 .env 继续用，不能换成空数据卷
+function Save-ShellDataDir {
+    if (-not $ShellDataDir -or (Get-EnvValue 'DATA_DIR')) { return }
+    $cid = Get-ProjectContainers $script:ProjectName ($script:CurrentInstance -eq 'default') @('label=com.docker.compose.service=desktop') | Select-Object -First 1
+    if (-not $cid) { return }
+    $mounts = (docker inspect -f '{{json .Mounts}}' $cid 2>$null) -join '' | ConvertFrom-Json
+    if (-not ($mounts | Where-Object { $_.Destination -eq '/config' -and $_.Type -eq 'bind' })) { return }
+    Set-EnvValue 'DATA_DIR' ($ShellDataDir -replace '\\', '/')
+    Write-Host "  ⚠ 这套环境的数据一直存在 $ShellDataDir（来自系统环境变量 DATA_DIR），已写入 .env 继续使用。" -ForegroundColor Yellow
+    Write-Host "    如果这个目录属于别的软件，请停止环境后把数据移到单独的目录，再修改 .env 里的 DATA_DIR。" -ForegroundColor Yellow
+}
+
 function Invoke-Compose {
+    if ($args[0] -in @('up', 'run')) { Save-ShellDataDir }
     $files = @('-p', $script:ProjectName, '--env-file', $script:EnvFile, '-f', 'compose.yaml')
     if (Test-Path -LiteralPath (Join-Path $Root 'compose.override.yaml')) { $files += @('-f', 'compose.override.yaml') }
     if (Test-Path -LiteralPath (Join-Path $Root 'compose.custom.yaml'))   { $files += @('-f', 'compose.custom.yaml') }
@@ -202,15 +222,13 @@ function Set-SettingsFromFile([string]$Path, [string]$Backup = '') {
     $before = @()
     if ($Backup -and [IO.File]::Exists($Backup)) { $before = @([IO.File]::ReadAllLines($Backup)) }
     $originalCount = $before.Count
-    $isolated = $PureIsolation -or (Get-EnvValue 'HOSTRUN_ENABLED') -eq '0'
     foreach ($entry in [IO.File]::ReadAllLines($Path)) {
         $remove = $entry.StartsWith('!')
         if ($remove -and -not $Backup) { $key = $entry.Substring(1) }
         elseif ($entry -cmatch '^([A-Z_]+)=') { $key = $Matches[1] }
         else { continue }
-        if ($key -cnotin @('MEM_LIMIT','BOX_SCALE','BOX_FULLCOLOR','DESKTOP_PORT','BOX_EXTRA_PORTS')) {
-            if ($key -cnotin @('SKILLS_DIR','DESKTOP_DIR','DOWNLOADS_DIR','CODE_DIR','BOX_DIRS_SET')) { continue }
-            if ($Backup -and $isolated) { continue }
+        if ($key -cnotin @('MEM_LIMIT','BOX_SCALE','BOX_FULLCOLOR','HOSTRUN_ENABLED','DESKTOP_PORT','BOX_EXTRA_PORTS','SKILLS_DIR','DESKTOP_DIR','DOWNLOADS_DIR','CODE_DIR','BOX_DIRS_SET')) {
+            continue
         }
         $previous = "!$key"
         for ($i = $lines.Count - 1; $i -ge 0; $i--) {
@@ -359,8 +377,23 @@ function Setup-HostrunDirs([bool]$Force) {
 function Setup-Dirs([bool]$Force) {
     if ($Auto) {
         if ($null -eq (Get-EnvValue 'DATA_DIR')) { Set-EnvValue 'DATA_DIR' '' }
-        if ($PureIsolation -or (Get-EnvValue 'HOSTRUN_ENABLED') -eq '0') {
+        if ($PureIsolation) {
             Set-EnvValue 'HOSTRUN_ENABLED' '0'
+            Set-EnvValue 'SKILLS_DIR' ''
+            Set-EnvValue 'DESKTOP_DIR' ''
+            Set-EnvValue 'DOWNLOADS_DIR' ''
+            Set-EnvValue 'CODE_DIR' ''
+            Write-Host "  ✓ 自动配置：纯隔离模式（HOSTRUN_ENABLED=0）" -ForegroundColor Green
+            return
+        }
+        if ((Get-EnvValue 'BOX_DIRS_SET') -eq '1') {
+            foreach ($k in @('SKILLS_DIR','DESKTOP_DIR','DOWNLOADS_DIR','CODE_DIR')) {
+                $dv = Get-EnvValue $k
+                if ($dv) { New-Item -ItemType Directory -Force -Path $dv -ErrorAction SilentlyContinue | Out-Null }
+            }
+            return
+        }
+        if ((Get-EnvValue 'HOSTRUN_ENABLED') -eq '0') {
             Set-EnvValue 'SKILLS_DIR' ''
             Set-EnvValue 'DESKTOP_DIR' ''
             Set-EnvValue 'DOWNLOADS_DIR' ''
@@ -368,7 +401,6 @@ function Setup-Dirs([bool]$Force) {
             Write-Host "  ✓ 自动配置：纯隔离模式（HOSTRUN_ENABLED=0）" -ForegroundColor Green
         } else {
             Set-EnvValue 'HOSTRUN_ENABLED' '1'
-            if ((Get-EnvValue 'BOX_DIRS_SET') -eq '1') { return }
             $profileNorm = ($env:USERPROFILE -replace '\\', '/').TrimEnd('/')
             $curSkills = Get-EnvValue 'SKILLS_DIR'
             $defSkills = if ($curSkills) { $curSkills } else { "$profileNorm/.agents/skills" }
@@ -444,7 +476,9 @@ function Get-ProxyAppliedFile {
 }
 
 function Get-CurrentProxyEnvSpec {
-    return "{0}|{1}|{2}|{3}" -f (Get-EnvValue 'PROXY_MODE'), (Get-EnvValue 'PROXY_PORT'), (Get-EnvValue 'PROXY_NODE_URL'), (Get-EnvValue 'PROXY_SUB_NODE')
+    $wg = Get-EnvValue 'PROXY_WG_URL'
+    $extra = if ($wg) { "|$wg" } else { '' }
+    return "{0}|{1}|{2}|{3}{4}" -f (Get-EnvValue 'PROXY_MODE'), (Get-EnvValue 'PROXY_PORT'), (Get-EnvValue 'PROXY_NODE_URL'), (Get-EnvValue 'PROXY_SUB_NODE'), $extra
 }
 
 function Save-ProxyAppliedSpec {
@@ -506,6 +540,7 @@ function Get-ConfiguredProxyAddr {
     if (-not (Test-Path -LiteralPath $sb)) { return $null }
     try {
         $cfg = Get-Content -LiteralPath $sb -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($cfg.endpoints -and @($cfg.endpoints).Count -gt 0) { return $null }
         $out = $cfg.outbounds | Select-Object -First 1
         if (-not $out -or $out.type -ne 'socks' -or -not $out.server_port -or $out.username) { return $null }
         $h = [string]$out.server
@@ -807,10 +842,54 @@ function Add-KeyLine([string]$Path, [string]$KeyLine) {
     return $true
 }
 
+function Remove-KeyLine([string]$Path, [string]$Blob) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    $lines = @([IO.File]::ReadAllLines($Path, $utf8NoBom))
+    # 只删带 hostrun: 标记的行，不碰用户自己的公钥
+    $keep = @($lines | Where-Object { -not ($_.Contains('hostrun:') -and (($_ -split '\s+') -ccontains $Blob)) })
+    if ($keep.Count -eq $lines.Count) { return }
+    $text = if ($keep.Count) { ($keep -join "`n") + "`n" } else { '' }
+    [IO.File]::WriteAllText($Path, $text, $utf8NoBom)
+}
+
+# 互通关闭后收回授权：先从本机授权文件删掉这套环境的公钥，再删容器里的私钥。
+# 其余配置保留，重新打开互通时会生成新密钥并沿用原来的选项。
+function Revoke-Hostrun {
+    $keyPath = "a=host; e=/config/.config/claude-vm-hostrun/env; [ ! -f `$e ] || a=`$(. `$e >/dev/null 2>&1; printf %s `${HOST_ALIAS:-host}); k=/config/.ssh/id_`$a"
+    $pub = @(Invoke-Compose exec -T -u abc desktop bash -c "$keyPath; [ ! -f `$k ] || ssh-keygen -y -P '' -f `$k" 2>$null) | Where-Object { $_ -match '^ssh-\S+ [A-Za-z0-9+/=]+' } | Select-Object -First 1
+    if (-not $pub) { return }
+    $blob = ($pub.Trim() -split '\s+')[1]
+    $userAk = Join-Path $env:USERPROFILE '.ssh\authorized_keys'
+    try { Remove-KeyLine $userAk $blob }
+    catch { Write-Host "  ! 没能从 $userAk 删除这套环境的公钥，请手动删除含 hostrun: 的对应行" -ForegroundColor Yellow }
+
+    # 管理员用户的授权文件要提权才能改：还能登录就说明公钥在那里
+    $probe = "$keyPath; ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 `$a echo ok"
+    $still = @(Invoke-Compose exec -T -u abc desktop bash -c $probe 2>$null) -match '^ok'
+    if ($still) {
+        $admAk = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+        $removed = $false
+        if (-not ($Action -eq 'rebuild' -and $env:GC_PANEL -eq '1')) {
+            $code = "`$ErrorActionPreference = 'Stop'`nfunction Remove-KeyLine {`n$((Get-Command Remove-KeyLine).Definition)`n}`ntry { Remove-KeyLine '$($admAk.Replace("'", "''"))' '$blob'; exit 0 } catch { exit 1 }"
+            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+            Write-Host '  正在收回容器的登录授权，请在弹出的 Windows 管理员授权框中点击「是」...' -ForegroundColor Yellow
+            try {
+                $proc = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc) -Verb RunAs -Wait -PassThru -ErrorAction Stop
+                $removed = ($proc.ExitCode -eq 0)
+            } catch { }
+        }
+        if (-not $removed) { Write-Host "  ! $admAk 里还留着这套环境的公钥（容器里的私钥会被删除）。建议用管理员身份删掉其中含 $($blob.Substring([Math]::Max(0, $blob.Length - 12))) 的那一行" -ForegroundColor Yellow }
+    }
+    Invoke-Compose exec -T -u abc desktop bash -c "$keyPath; rm -f `$k `$k.pub" *> $null
+    if ($LASTEXITCODE -eq 0) { Write-Host '  ✓ 宿主机互通已关闭，容器的 SSH 密钥已删除' -ForegroundColor Green }
+    else { Write-Host '  ! 没能删除容器里的 SSH 密钥，请重启这套环境再试一次' -ForegroundColor Yellow }
+}
+
 # 自动启用 Windows OpenSSH Server、配置防火墙与 administrators_authorized_keys 权限，并在容器内跑通 box-hostrun-setup
 function Ensure-Hostrun([bool]$Force) {
     $hr = Get-EnvValue 'HOSTRUN_ENABLED'
-    if ($hr -eq '0' -and -not $Force) { return }
+    if ($hr -eq '0' -and -not $Force) { Revoke-Hostrun; return }
 
     # 快速检查：已经打通时直接跳过，不弹 UAC
     if (-not $Force -and (Test-PortLocal 22)) {
@@ -851,6 +930,11 @@ function Ensure-Hostrun([bool]$Force) {
         if ($LASTEXITCODE -ne 0) { $needElev = $true }
     }
 
+    if ($needElev -and $Action -eq 'rebuild' -and $env:GC_PANEL -eq '1') {
+        # 重建是无人值守的任务，不能卡在管理员授权框等用户选择。
+        Write-Host '  宿主机互通需要管理员授权，请稍后双击 windows\hostrun.bat 修复。' -ForegroundColor Yellow
+        return
+    }
     if ($needElev) {
         $statusFile = Join-Path $env:TEMP "goldcage-sshd-status-$PID.txt"
         $elevScript = Join-Path $env:TEMP "goldcage-sshd-setup-$PID.ps1"
@@ -1162,8 +1246,15 @@ function Ensure-Docker {
 # 读取 Windows 真实屏幕物理分辨率与缩放比（通过 gdi32 GetDeviceCaps DESKTOPHORZRES / HORZRES 读取，
 # 彻底规避 Win10 22H2 / Win11 下 PowerShell 控制台进程已被系统初始化为 DPI-Unaware 导致 SetProcessDPIAware / GetDpiForSystem 仍返回 96、
 # 以及单屏缩放不写注册表 AppliedDPI 导致误判为 BOX_SCALE=1 发糊的问题）：
-# 只要开启了 125% 及以上缩放（scale >= 1.15），或物理宽度 >= 2560（2K/4K 屏），一律默认使用 2x HiDPI 锐利渲染（配合浏览器平滑超采样）；
-# 仅原生 100% 缩放的 1080p 及以下屏幕使用 1x（1:1 物理像素对齐）。
+# 系统开了 125% 及以上缩放（scale >= 1.15），或是 4K 及以上的屏（短边 >= 2160），默认 2x HiDPI 渲染（配合浏览器平滑超采样）；
+# 其余 100% 缩放的屏幕（1080p、2K、带鱼屏）用 1x：1:1 物理像素对齐，文字最清晰，也省 CPU。
+function Get-BoxScaleFor([int]$LogW, [int]$PhysW, [int]$PhysH, [int]$Dpi) {
+    if ([Math]::Min($PhysW, $PhysH) -ge 2160) { return '2' }
+    if ($LogW -gt 0 -and $PhysW -gt 0 -and (($PhysW / [double]$LogW) -ge 1.15)) { return '2' }
+    if ($Dpi -ge 115) { return '2' }
+    return '1'
+}
+
 function Get-RecommendedBoxScale {
     try {
         if (-not ('GcDpi' -as [type])) {
@@ -1184,9 +1275,8 @@ public static class GcDpi {
                 $logW  = [GcDpi]::GetDeviceCaps($hdc, 8)    # HORZRES（逻辑宽度，如 1080p@125% 为 1536）
                 $physW = [GcDpi]::GetDeviceCaps($hdc, 118)  # DESKTOPHORZRES（真实物理像素宽度，不受进程 DPI 虚拟化影响）
                 $logDpi = [GcDpi]::GetDeviceCaps($hdc, 88)  # LOGPIXELSX
-                if ($physW -ge 2560) { return '2' }
-                if ($logW -gt 0 -and $physW -gt 0 -and (($physW / [double]$logW) -ge 1.15)) { return '2' }
-                if ($logDpi -ge 115) { return '2' }
+                $physH = [GcDpi]::GetDeviceCaps($hdc, 117)  # DESKTOPVERTRES（真实物理像素高度）
+                if ((Get-BoxScaleFor $logW $physW $physH $logDpi) -eq '2') { return '2' }
             } finally {
                 [void][GcDpi]::ReleaseDC([IntPtr]::Zero, $hdc)
             }
@@ -1251,53 +1341,110 @@ function Save-SubscriptionToFile([string]$Url, [string]$DestFile) {
     } catch { return $false }
 }
 
-function Convert-NodeUrlToSingBox([string]$Url, [string]$SelectNode, [string]$OutSb, [bool]$Interactive) {
+function ConvertTo-NormalizedWgUri([string]$Raw) {
+    if (-not $Raw -or -not $Raw.Trim()) { return '' }
+    $unq = $Raw.Trim().Trim("'", '"')
+    if (-not $unq.Contains("`n") -and (Test-Path -LiteralPath $unq)) {
+        $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -NormalizeWg -WgFile $unq 2>$null) -join ''
+        if ($LASTEXITCODE -eq 0 -and $out.Trim()) { return $out.Trim() }
+        return ''
+    }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("gc-wgnorm-" + [guid]::NewGuid().ToString('N') + ".conf")
+    try {
+        [IO.File]::WriteAllText($tmp, $Raw, (New-Object Text.UTF8Encoding($false)))
+        $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -NormalizeWg -WgFile $tmp 2>$null) -join ''
+        if ($LASTEXITCODE -eq 0 -and $out.Trim()) { return $out.Trim() }
+        return ''
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Convert-PortToSingBox([string]$PortSpec, [string]$OutSb, [string]$WgUrl = '') {
+    $script:RenderedNodeSummary = ''
+    $wgTmp = ''
+    try {
+        $rArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $RenderScript, '-Mode', 'port', '-Port', $PortSpec, '-Out', $OutSb)
+        if ($WgUrl) {
+            $wgTmp = Join-Path ([IO.Path]::GetTempPath()) ("gc-wg-" + [guid]::NewGuid().ToString('N') + ".conf")
+            [IO.File]::WriteAllText($wgTmp, $WgUrl, (New-Object Text.UTF8Encoding($false)))
+            $rArgs += @('-WgFile', $wgTmp)
+        }
+        $summary = (& powershell @rArgs 2>$null) -join ''
+        if ($LASTEXITCODE -ne 0 -or -not $summary) { return $false }
+        $sp = $summary -split "`t", 3
+        $script:RenderedNodeSummary = "$($sp[2]) ($($sp[0]) · $($sp[1]))"
+        return $true
+    } catch { return $false }
+    finally { if ($wgTmp) { Remove-Item -LiteralPath $wgTmp -Force -ErrorAction SilentlyContinue } }
+}
+
+function Convert-NodeUrlToSingBox([string]$Url, [string]$SelectNode, [string]$OutSb, [bool]$Interactive, [string]$WgUrl = '') {
     $script:SelectedSubNode = ''
     $script:RenderedNodeSummary = ''
-    if (Test-SubscriptionHttpUrl $Url) {
-        $subTmp = Join-Path ([IO.Path]::GetTempPath()) ("gc-sub-" + [guid]::NewGuid().ToString('N') + ".txt")
-        Write-Host "  正在拉取订阅链接..."
-        if (-not (Save-SubscriptionToFile $Url $subTmp)) {
-            Remove-Item -LiteralPath $subTmp -Force -ErrorAction SilentlyContinue
-            return $false
-        }
-        try {
-            $listLines = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -SubFile $subTmp -List 2>$null | Where-Object { $_ })
-            if ($LASTEXITCODE -ne 0 -or $listLines.Count -eq 0) {
+    $script:NormalizedNodeUrl = $Url
+    $wgTmp = ''
+    if ($WgUrl) {
+        $wgTmp = Join-Path ([IO.Path]::GetTempPath()) ("gc-wg-" + [guid]::NewGuid().ToString('N') + ".conf")
+        [IO.File]::WriteAllText($wgTmp, $WgUrl, (New-Object Text.UTF8Encoding($false)))
+    }
+    try {
+        if (Test-SubscriptionHttpUrl $Url) {
+            $subTmp = Join-Path ([IO.Path]::GetTempPath()) ("gc-sub-" + [guid]::NewGuid().ToString('N') + ".txt")
+            Write-Host "  正在拉取订阅链接..."
+            if (-not (Save-SubscriptionToFile $Url $subTmp)) {
                 Remove-Item -LiteralPath $subTmp -Force -ErrorAction SilentlyContinue
                 return $false
             }
-            $sel = $SelectNode
-            if ($listLines.Count -gt 1 -and $Interactive -and -not $sel) {
-                Write-Host "  已从订阅解析出 $($listLines.Count) 个节点：" -ForegroundColor Cyan
-                foreach ($ln in $listLines) {
-                    $parts = $ln -split "`t", 4
-                    Write-Host ("    [{0}] {1,-10} {2,-26} {3}" -f $parts[0], $parts[1], $parts[2], $parts[3])
+            try {
+                $listLines = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -SubFile $subTmp -List 2>$null | Where-Object { $_ })
+                if ($LASTEXITCODE -ne 0 -or $listLines.Count -eq 0) {
+                    Remove-Item -LiteralPath $subTmp -Force -ErrorAction SilentlyContinue
+                    return $false
                 }
-                $pick = (Read-Host "  请输入本套环境要绑定的节点序号或关键字（直接回车默认选 1）").Trim()
-                $sel = if ($pick) { $pick } else { '1' }
+                $sel = $SelectNode
+                if ($listLines.Count -gt 1 -and $Interactive -and -not $sel) {
+                    Write-Host "  已从订阅解析出 $($listLines.Count) 个节点：" -ForegroundColor Cyan
+                    foreach ($ln in $listLines) {
+                        $parts = $ln -split "`t", 4
+                        Write-Host ("    [{0}] {1,-10} {2,-26} {3}" -f $parts[0], $parts[1], $parts[2], $parts[3])
+                    }
+                    $pick = (Read-Host "  请输入本套环境要绑定的节点序号或关键字（直接回车默认选 1）").Trim()
+                    $sel = if ($pick) { $pick } else { '1' }
+                }
+                if (-not $sel) { $sel = '1' }
+                $rArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $RenderScript, '-Mode', 'node', '-SubFile', $subTmp, '-Select', $sel, '-Out', $OutSb)
+                if ($wgTmp) { $rArgs += @('-WgFile', $wgTmp) }
+                $summary = (& powershell @rArgs 2>$null) -join ''
+                Remove-Item -LiteralPath $subTmp -Force -ErrorAction SilentlyContinue
+                if ($LASTEXITCODE -ne 0 -or -not $summary) { return $false }
+                $script:SelectedSubNode = $sel
+                $sp = $summary -split "`t", 3
+                $script:RenderedNodeSummary = "$($sp[2]) ($($sp[0]) · $($sp[1]))"
+                return $true
+            } catch {
+                Remove-Item -LiteralPath $subTmp -Force -ErrorAction SilentlyContinue
+                return $false
             }
-            if (-not $sel) { $sel = '1' }
-            $summary = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -SubFile $subTmp -Select $sel -Out $OutSb 2>$null) -join ''
-            Remove-Item -LiteralPath $subTmp -Force -ErrorAction SilentlyContinue
+        } else {
+            $effUrl = $Url
+            $unq = $Url.Trim().Trim("'", '"')
+            if ((-not $unq.Contains("`n") -and (Test-Path -LiteralPath $unq)) -or ($Url -match '(?i)\[Interface\]' -and $Url -match '(?i)\[Peer\]')) {
+                $norm = ConvertTo-NormalizedWgUri $Url
+                if (-not $norm) { return $false }
+                $effUrl = $norm
+                $script:NormalizedNodeUrl = $norm
+            }
+            $rArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $RenderScript, '-Mode', 'node', '-Uri', $effUrl, '-Out', $OutSb)
+            if ($wgTmp) { $rArgs += @('-WgFile', $wgTmp) }
+            $summary = (& powershell @rArgs 2>$null) -join ''
             if ($LASTEXITCODE -ne 0 -or -not $summary) { return $false }
-            $script:SelectedSubNode = $sel
             $sp = $summary -split "`t", 3
             $script:RenderedNodeSummary = "$($sp[2]) ($($sp[0]) · $($sp[1]))"
             return $true
-        } catch {
-            Remove-Item -LiteralPath $subTmp -Force -ErrorAction SilentlyContinue
-            return $false
         }
-    } else {
-        try {
-            $summary = (& powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -Uri $Url -Out $OutSb 2>$null) -join ''
-            if ($LASTEXITCODE -ne 0 -or -not $summary) { return $false }
-            $sp = $summary -split "`t", 3
-            $script:RenderedNodeSummary = "$($sp[2]) ($($sp[0]) · $($sp[1]))"
-            return $true
-        } catch { return $false }
-    }
+    } catch { return $false }
+    finally { if ($wgTmp) { Remove-Item -LiteralPath $wgTmp -Force -ErrorAction SilentlyContinue } }
 }
 
 function Test-SingBoxJsonSyntax([string]$SbPath) {
@@ -1333,10 +1480,11 @@ function Test-NetKillSwitch {
 
 function Invoke-ComposeBuildWithOutlet([string[]]$ExtraArgs = @()) {
     # 构建输出必须交给 Out-Host：留在管道里会混进返回值，构建成功也会被当成失败
-    $mode = Get-EnvValue 'PROXY_MODE'
-    $pUrl = Get-EnvValue 'PROXY_URL'
-    $sb   = Get-InstanceSingBoxPath
-    if ($mode -notin @('node', 'custom') -and $pUrl) {
+    $mode  = Get-EnvValue 'PROXY_MODE'
+    $pUrl  = Get-EnvValue 'PROXY_URL'
+    $wgUrl = Get-EnvValue 'PROXY_WG_URL'
+    $sb    = Get-InstanceSingBoxPath
+    if ($mode -notin @('node', 'custom') -and -not $wgUrl -and $pUrl) {
         $bArgs = @('build') + $ExtraArgs
         Invoke-Compose @bArgs | Out-Host
         return $LASTEXITCODE
@@ -1398,19 +1546,20 @@ function Set-OutletPortInteractive([string]$SbPath, [string]$DefaultPort = '7890
     }
     Set-EnvValue 'PROXY_NODE_URL' ''
     Set-EnvValue 'PROXY_SUB_NODE' ''
+    Set-EnvValue 'PROXY_WG_URL' ''
     Set-EnvValue 'PROXY_URL' "http://${proxyHost}:$port"
 }
 
 function Set-OutletNodeInteractive([string]$SbPath, [string]$PresetLink = '') {
-    Write-Host "  支持直接粘贴自建 VPN 节点分享链接或订阅链接："
-    Write-Host "  · 单节点链接：vless://  hy2://  hysteria2://  trojan://  vmess://  ss://  tuic://  socks5://"
-    Write-Host "  · 订阅链接：  https://...（支持 Base64 / Clash YAML / sing-box JSON 订阅；多节点可选择）"
+    Write-Host "  支持直接粘贴自建 VPN 节点分享链接、WireGuard 配置文件路径或订阅链接："
+    Write-Host "  · 单节点链接：vless://  hy2://  hysteria2://  trojan://  vmess://  ss://  tuic://  wireguard://  socks5://"
+    Write-Host "  · 订阅链接：  https://...（支持 Base64 / Clash YAML / sing-box JSON 订阅；也可粘贴本地 .conf 文件路径）"
     Write-Host "  （导入后由本容器内置 sing-box 100% 全局直连该节点，对本机 VPN 零依赖、零改动）" -ForegroundColor DarkGray
     $link = ''
     while ($true) {
         if ($PresetLink) { $link = $PresetLink; $PresetLink = '' }
         else {
-            $raw = Read-Host "  请粘贴节点链接或订阅链接"
+            $raw = Read-Host "  请粘贴节点链接、订阅链接或 .conf 文件路径"
             if ($null -eq $raw) { Fail "没有读到输入，请双击 windows\start.bat 运行" }
             $link = $raw.Trim()
         }
@@ -1421,6 +1570,7 @@ function Set-OutletNodeInteractive([string]$SbPath, [string]$PresetLink = '') {
             Write-Host "  ✗ 无法解析该节点或订阅链接，请检查链接是否完整" -ForegroundColor Yellow
             continue
         }
+        $link = $script:NormalizedNodeUrl
         if (-not (Test-SingBoxJsonSyntax $tmpSb)) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
             Write-Host "  ✗ 生成的节点参数未通过 sing-box 校验，请检查链接参数是否正确" -ForegroundColor Yellow
@@ -1450,39 +1600,102 @@ function Set-OutletNodeInteractive([string]$SbPath, [string]$PresetLink = '') {
     Set-EnvValue 'PROXY_MODE' 'node'
     Set-EnvValue 'PROXY_NODE_URL' $link
     Set-EnvValue 'PROXY_SUB_NODE' $script:SelectedSubNode
+    Set-EnvValue 'PROXY_WG_URL' ''
     Set-EnvValue 'PROXY_URL' ''
     $script:ProxyShown = "独立节点直连 · $($script:RenderedNodeSummary)"
+}
+
+function Set-OutletWgChainInteractive([string]$SbPath, [string]$DefaultPort = '7890') {
+    $frontSb = Join-Path ([IO.Path]::GetTempPath()) ("gc-sb-front-" + [guid]::NewGuid().ToString('N') + ".json")
+    Write-Host ""
+    Write-Host "  【第 1 步：设置前置代理（负责将 WireGuard 的 UDP 握手与加密流量送到海外）】" -ForegroundColor Cyan
+    Write-Host "    [1] 使用本机 / 局域网代理端口（默认 $DefaultPort，需客户端支持 SOCKS5 UDP 转发）"
+    Write-Host "    [2] 使用独立跳板节点或订阅（推荐支持 UDP 的 VLESS / Hysteria2 / Trojan / SS / TUIC）"
+    $fa = (Read-Host "  请选择前置代理方式 1 或 2（直接回车选 1）").Trim()
+    if ($fa -eq '2') { Set-OutletNodeInteractive $frontSb '' } else { Set-OutletPortInteractive $frontSb $DefaultPort }
+    Remove-Item -LiteralPath $frontSb -Force -ErrorAction SilentlyContinue
+
+    Write-Host ""
+    Write-Host "  【第 2 步：导入海外 WireGuard 服务端配置（三层 IP 隧道落地）】" -ForegroundColor Cyan
+    $wgUri = ''
+    while ($true) {
+        $raw = Read-Host "  请粘贴 wireguard:// 链接或海外 WireGuard .conf 文件路径"
+        if ($null -eq $raw) { Fail "没有读到输入" }
+        $wgUri = ConvertTo-NormalizedWgUri $raw.Trim()
+        if (-not $wgUri) {
+            Write-Host "  ✗ WireGuard 配置解析失败：请输入有效的 wireguard:// 链接或本地 .conf 文件路径（更多行粘贴推荐在启动器图形面板操作）" -ForegroundColor Yellow
+            continue
+        }
+        $tmpSb = Join-Path ([IO.Path]::GetTempPath()) ("gc-sb-wg-" + [guid]::NewGuid().ToString('N') + ".json")
+        $rendered = if ((Get-EnvValue 'PROXY_MODE') -eq 'node') {
+            Convert-NodeUrlToSingBox (Get-EnvValue 'PROXY_NODE_URL') (Get-EnvValue 'PROXY_SUB_NODE') $tmpSb $false $wgUri
+        } else {
+            Convert-PortToSingBox (Get-EnvValue 'PROXY_PORT') $tmpSb $wgUri
+        }
+        if (-not $rendered -or -not (Test-SingBoxJsonSyntax $tmpSb)) {
+            Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
+            Write-Host "  ✗ 链式 WireGuard 配置未通过校验（请确认海外 Endpoint 不是 127.0.0.1 且前置代理非纯 HTTP）" -ForegroundColor Yellow
+            continue
+        }
+        Write-Host "  正在测试「前置代理 → 海外 WireGuard 三层隧道」$($script:RenderedNodeSummary) 连通性..." -NoNewline
+        $ok = $false
+        if (Start-SingBoxBridge $tmpSb) {
+            $ok = Test-Proxy '127.0.0.1' $script:BridgePort
+            Stop-SingBoxBridge
+        }
+        $dir = Split-Path -Parent $SbPath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        if ($ok) {
+            Write-Host " 握手成功 ✓（三层隧道已连通）" -ForegroundColor Green
+            Move-Item -LiteralPath $tmpSb -Destination $SbPath -Force
+            break
+        }
+        Write-Host " 握手超时" -ForegroundColor Yellow
+        $yn = Read-Host "  未能建立 WireGuard 握手（请确认前置代理支持 UDP 转发，且海外 WG Endpoint/密钥正确）。回车重填，输入 y 仍保存"
+        if ($yn -match '^[yY]') { Move-Item -LiteralPath $tmpSb -Destination $SbPath -Force; break }
+        Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
+    }
+    Set-EnvValue 'PROXY_WG_URL' $wgUri
+    Set-EnvValue 'PROXY_URL' ''
+    $script:ProxyShown = "三层 WireGuard 链式落地 · $($script:RenderedNodeSummary)"
 }
 
 function Set-OutletInteractive([string]$SbPath, [string]$DefaultPort = '') {
     $curP = Get-EnvValue 'PROXY_PORT'
     if (-not $DefaultPort) { $DefaultPort = if ($curP) { $curP } else { '7890' } }
-    Write-Host "  请选择这套环境的网络出口方式（后期随时可双击 windows\config.bat 或改 .env 切换）：" -ForegroundColor Cyan
+    Write-Host "  请选择这套环境的网络出口方式（后期随时可双击 windows\config.bat 或在面板切换）：" -ForegroundColor Cyan
     Write-Host "    [1] 使用本机 / 局域网代理软件的全局端口（默认，直接回车）"
     Write-Host "    [2] 导入独立 VPN 节点链接 / 订阅链接（容器直连，不依赖本机 VPN；多开每套可导不同节点实现 IP 完全隔离）"
+    Write-Host "    [3] 前置代理 + WireGuard 三层隧道落地（经前置代理转发 UDP 到海外 WG，消除 TCP 与浏览器延迟差特征）"
     while ($true) {
-        $ans = Read-Host "  请选择 1 或 2（也可直接粘贴节点/订阅链接）"
+        $ans = Read-Host "  请选择 1、2 或 3（也可直接粘贴节点/订阅链接）"
         if ($null -eq $ans) { Fail "没有读到输入，请双击 windows\start.bat 运行" }
         $ans = $ans.Trim()
         if ($ans -eq '' -or $ans -eq '1') { Set-OutletPortInteractive $SbPath $DefaultPort; break }
         elseif ($ans -eq '2') { Set-OutletNodeInteractive $SbPath ''; break }
-        elseif ($ans -match '^(?i)(vless|vmess|trojan|ss|hysteria2|hy2|tuic|socks5|socks|https?)://') { Set-OutletNodeInteractive $SbPath $ans; break }
+        elseif ($ans -eq '3') { Set-OutletWgChainInteractive $SbPath $DefaultPort; break }
+        elseif ($ans -match '^(?i)(vless|vmess|trojan|ss|hysteria2|hy2|tuic|wireguard|wg|socks5|socks|https?)://') { Set-OutletNodeInteractive $SbPath $ans; break }
         elseif ($ans -match '^([A-Za-z0-9.\-]+:)?[0-9]{2,5}$') { Set-OutletPortInteractive $SbPath $ans; break }
-        else { Write-Host "  ✗ 请输入 1、2，或直接粘贴节点链接 / 端口号" -ForegroundColor Yellow }
+        else { Write-Host "  ✗ 请输入 1、2、3，或直接粘贴节点链接 / 端口号" -ForegroundColor Yellow }
     }
     Save-ProxyAppliedSpec
     Write-Host "  ✓ 已配置网络出口：$($script:ProxyShown)" -ForegroundColor Green
 }
 
 function Set-OutletAuto([string]$SbPath) {
+    $wgUri = ''
+    if ($Wg) {
+        $wgUri = ConvertTo-NormalizedWgUri $Wg
+        if (-not $wgUri) { Fail "无法解析 -Wg 指定的 WireGuard 配置（请检查 wireguard:// 链接或 .conf 文件）" }
+    }
     $nodeIn = $Node
-    if (-not $nodeIn -and $Proxy -match '^(?i)(vless|vmess|trojan|ss|hysteria2|hy2|tuic|https?)://') { $nodeIn = $Proxy }
+    if (-not $nodeIn -and $Proxy -match '^(?i)(vless|vmess|trojan|ss|hysteria2|hy2|tuic|wireguard|wg|https?)://') { $nodeIn = $Proxy }
     if ($nodeIn) {
         Ensure-Docker
         $tmpSb = Join-Path ([IO.Path]::GetTempPath()) ("gc-sb-auto-" + [guid]::NewGuid().ToString('N') + ".json")
-        if (-not (Convert-NodeUrlToSingBox $nodeIn $SubNode $tmpSb $false)) {
+        if (-not (Convert-NodeUrlToSingBox $nodeIn $SubNode $tmpSb $false $wgUri)) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
-            Fail "无法解析 -Node 指定的节点或订阅链接"
+            Fail "无法解析 -Node / -Wg 指定的节点或订阅链接"
         }
         if (-not (Test-SingBoxJsonSyntax $tmpSb)) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
@@ -1495,17 +1708,18 @@ function Set-OutletAuto([string]$SbPath) {
         }
         if (-not $ok) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
-            Fail "指定的独立 VPN 节点无法连通外网（$($script:RenderedNodeSummary)）"
+            Fail "指定的独立节点 / WireGuard 隧道无法连通外网（$($script:RenderedNodeSummary)）"
         }
         $dir = Split-Path -Parent $SbPath
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         Move-Item -LiteralPath $tmpSb -Destination $SbPath -Force
         Set-EnvValue 'PROXY_MODE' 'node'
-        Set-EnvValue 'PROXY_NODE_URL' $nodeIn
+        Set-EnvValue 'PROXY_NODE_URL' $script:NormalizedNodeUrl
         Set-EnvValue 'PROXY_SUB_NODE' $script:SelectedSubNode
+        Set-EnvValue 'PROXY_WG_URL' $wgUri
         Set-EnvValue 'PROXY_URL' ''
         Save-ProxyAppliedSpec
-        Write-Host "  ✓ 已自动导入并验证独立 VPN 节点：$($script:RenderedNodeSummary)" -ForegroundColor Green
+        Write-Host "  ✓ 已自动导入并验证出口隧道：$($script:RenderedNodeSummary)" -ForegroundColor Green
         return
     }
 
@@ -1542,13 +1756,34 @@ function Set-OutletAuto([string]$SbPath) {
     }
     $dir = Split-Path -Parent $SbPath
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode port -Port "${proxyHost}:$port" -Out $SbPath *> $null
+    if ($wgUri) {
+        Ensure-Docker
+        $tmpSb = Join-Path ([IO.Path]::GetTempPath()) ("gc-sb-autowg-" + [guid]::NewGuid().ToString('N') + ".json")
+        if (-not (Convert-PortToSingBox "${proxyHost}:$port" $tmpSb $wgUri) -or -not (Test-SingBoxJsonSyntax $tmpSb)) {
+            Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
+            Fail "无法生成或校验端口 + WireGuard 三层链式配置"
+        }
+        $ok = $false
+        if (Start-SingBoxBridge $tmpSb) {
+            $ok = Test-Proxy '127.0.0.1' $script:BridgePort
+            Stop-SingBoxBridge
+        }
+        if (-not $ok) {
+            Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
+            Fail "经代理端口 $port 转发 WireGuard UDP 握手超时（请确认代理软件支持 SOCKS5 UDP 且海外 WG 服务端正常）"
+        }
+        Move-Item -LiteralPath $tmpSb -Destination $SbPath -Force
+    } else {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode port -Port "${proxyHost}:$port" -Out $SbPath *> $null
+    }
     Set-EnvValue 'PROXY_MODE' 'port'
-    if ($proxyHost -eq 'host.docker.internal') { Set-EnvValue 'PROXY_PORT' "$port"; $shown = "本机端口 $port" }
-    else { Set-EnvValue 'PROXY_PORT' "${proxyHost}:$port"; $shown = "${proxyHost}:$port" }
+    $wgSuffix = if ($wgUri) { ' + WireGuard 三层落地' } else { '' }
+    if ($proxyHost -eq 'host.docker.internal') { Set-EnvValue 'PROXY_PORT' "$port"; $shown = "本机端口 $port$wgSuffix" }
+    else { Set-EnvValue 'PROXY_PORT' "${proxyHost}:$port"; $shown = "${proxyHost}:$port$wgSuffix" }
     Set-EnvValue 'PROXY_NODE_URL' ''
     Set-EnvValue 'PROXY_SUB_NODE' ''
-    Set-EnvValue 'PROXY_URL' "http://${proxyHost}:$port"
+    Set-EnvValue 'PROXY_WG_URL' $wgUri
+    Set-EnvValue 'PROXY_URL' $(if ($wgUri) { '' } else { "http://${proxyHost}:$port" })
     Save-ProxyAppliedSpec
     Write-Host "  ✓ 已自动探测并配置上游代理：$shown" -ForegroundColor Green
 }
@@ -1562,12 +1797,19 @@ function Sync-OutletFromEnv {
         Set-EnvValue 'PROXY_URL' ''
         return
     }
+    $wgVal = Get-EnvValue 'PROXY_WG_URL'
+    $wgUri = ''
+    if ($wgVal) {
+        $wgUri = ConvertTo-NormalizedWgUri $wgVal
+        if (-not $wgUri) { Fail ".env 中 PROXY_WG_URL 格式无效，请填入有效的 wireguard:// 链接或 .conf 文件路径" }
+        if ($wgUri -ne $wgVal) { Set-EnvValue 'PROXY_WG_URL' $wgUri }
+    }
     $af = Get-ProxyAppliedFile
     $curSpec = Get-CurrentProxyEnvSpec
     $oldSpec = if (Test-Path -LiteralPath $af) { (Get-Content -LiteralPath $af -Raw -Encoding UTF8).Trim() } else { '' }
     if ((Test-Path -LiteralPath $sb) -and (Test-Path -LiteralPath $af) -and ($curSpec -eq $oldSpec)) { return }
 
-    if ((Test-Path -LiteralPath $sb) -and -not (Test-Path -LiteralPath $af) -and $mode -eq 'port' -and -not (Get-EnvValue 'PROXY_NODE_URL')) {
+    if ((Test-Path -LiteralPath $sb) -and -not (Test-Path -LiteralPath $af) -and $mode -eq 'port' -and -not (Get-EnvValue 'PROXY_NODE_URL') -and -not $wgUri) {
         try {
             $cfg = Get-Content -LiteralPath $sb -Raw -Encoding UTF8 | ConvertFrom-Json
             $existPort = [string]($cfg.outbounds[0].server_port)
@@ -1588,26 +1830,40 @@ function Sync-OutletFromEnv {
         $subVal  = Get-EnvValue 'PROXY_SUB_NODE'
         if (-not $nodeVal) { Fail ".env 中设置了 PROXY_MODE=node，但 PROXY_NODE_URL 为空；请填入节点/订阅链接或运行 windows\config.bat" }
         $tmpSb = Join-Path ([IO.Path]::GetTempPath()) ("gc-sb-sync-" + [guid]::NewGuid().ToString('N') + ".json")
-        if (-not (Convert-NodeUrlToSingBox $nodeVal $subVal $tmpSb $false) -or -not (Test-SingBoxJsonSyntax $tmpSb)) {
+        if (-not (Convert-NodeUrlToSingBox $nodeVal $subVal $tmpSb $false $wgUri) -or -not (Test-SingBoxJsonSyntax $tmpSb)) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
-            Fail "无法解析或校验 .env 中的 PROXY_NODE_URL，请检查链接格式"
+            Fail "无法解析或校验 .env 中的 PROXY_NODE_URL / PROXY_WG_URL，请检查链接格式"
         }
+        if ($script:NormalizedNodeUrl -and $script:NormalizedNodeUrl -ne $nodeVal) { Set-EnvValue 'PROXY_NODE_URL' $script:NormalizedNodeUrl }
         Move-Item -LiteralPath $tmpSb -Destination $sb -Force
         Set-EnvValue 'PROXY_URL' ''
         Save-ProxyAppliedSpec
-        Write-Host "  ↻ 已根据 .env 中的 PROXY_NODE_URL 自动更新 sing-box 节点配置：$($script:RenderedNodeSummary)" -ForegroundColor Cyan
+        Write-Host "  ↻ 已根据 .env 自动更新 sing-box 节点配置：$($script:RenderedNodeSummary)" -ForegroundColor Cyan
     } elseif ($mode -eq 'port') {
         $portVal = Get-EnvValue 'PROXY_PORT'; if (-not $portVal) { $portVal = '7890' }
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode port -Port $portVal -Out $sb *> $null
-        if ($LASTEXITCODE -ne 0) { Fail ".env 中 PROXY_PORT 格式无效：$portVal" }
-        $h = 'host.docker.internal'; $p = $portVal
-        if ($portVal -match '^([^:]+):(\d+)$') {
-            $h = $Matches[1]; $p = $Matches[2]
-            if ($h -in @('127.0.0.1', 'localhost')) { $h = 'host.docker.internal' }
+        if ($wgUri) {
+            Ensure-Docker
+            $tmpSb = Join-Path ([IO.Path]::GetTempPath()) ("gc-sb-syncp-" + [guid]::NewGuid().ToString('N') + ".json")
+            if (-not (Convert-PortToSingBox $portVal $tmpSb $wgUri) -or -not (Test-SingBoxJsonSyntax $tmpSb)) {
+                Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
+                Fail ".env 中 PROXY_PORT / PROXY_WG_URL 链式配置无效"
+            }
+            Move-Item -LiteralPath $tmpSb -Destination $sb -Force
+            Set-EnvValue 'PROXY_URL' ''
+            Save-ProxyAppliedSpec
+            Write-Host "  ↻ 已根据 .env 自动更新端口 + WireGuard 三层配置：$($script:RenderedNodeSummary)" -ForegroundColor Cyan
+        } else {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode port -Port $portVal -Out $sb *> $null
+            if ($LASTEXITCODE -ne 0) { Fail ".env 中 PROXY_PORT 格式无效：$portVal" }
+            $h = 'host.docker.internal'; $p = $portVal
+            if ($portVal -match '^([^:]+):(\d+)$') {
+                $h = $Matches[1]; $p = $Matches[2]
+                if ($h -in @('127.0.0.1', 'localhost')) { $h = 'host.docker.internal' }
+            }
+            Set-EnvValue 'PROXY_URL' "http://${h}:$p"
+            Save-ProxyAppliedSpec
+            Write-Host "  ↻ 已根据 .env 中的 PROXY_PORT 自动更新代理端口配置：$portVal" -ForegroundColor Cyan
         }
-        Set-EnvValue 'PROXY_URL' "http://${h}:$p"
-        Save-ProxyAppliedSpec
-        Write-Host "  ↻ 已根据 .env 中的 PROXY_PORT 自动更新代理端口配置：$portVal" -ForegroundColor Cyan
     }
 
     if (Invoke-Compose ps -q net 2>$null) {
@@ -1688,6 +1944,14 @@ function New-GoldCageInstance([string]$Name) {
     Set-EnvValue 'DESKTOP_PORT' "$port"
     Set-EnvValue 'BOX_DISPLAY_NAME' ([string]$env:GC_NEW_DISPLAY_NAME)   # 启动器传入；命令行新建时留空，不沿用默认实例的
     Set-EnvValue 'BOX_NOTE' ([string]$env:GC_NEW_NOTE)
+    if ($env:GC_NEW_HOSTRUN) { Set-EnvValue 'HOSTRUN_ENABLED' $env:GC_NEW_HOSTRUN }
+    if ($env:GC_NEW_DIRS_SET -eq '1') {
+        Set-EnvValue 'CODE_DIR' ([string]$env:GC_NEW_CODE_DIR)
+        Set-EnvValue 'DESKTOP_DIR' ([string]$env:GC_NEW_DESKTOP_DIR)
+        Set-EnvValue 'DOWNLOADS_DIR' ([string]$env:GC_NEW_DOWNLOADS_DIR)
+        Set-EnvValue 'SKILLS_DIR' ([string]$env:GC_NEW_SKILLS_DIR)
+        Set-EnvValue 'BOX_DIRS_SET' '1'
+    }
     Set-EnvValue 'BOX_HOSTNAME' ''
     Set-EnvValue 'DATA_VOLUME' "desktop-${Name}_config"
     Set-EnvValue 'SINGBOX_CONFIG' "./instances/$Name/sing-box.json"
@@ -1697,6 +1961,8 @@ function New-GoldCageInstance([string]$Name) {
     Set-EnvValue 'BOX_TZ' 'auto'
     Set-EnvValue 'BOX_LANG' 'auto'
     Set-EnvValue 'BOX_LOCKED_IP' ''
+    # 启动器会先从模板复制出 .env（里面固定是 2），所以新建环境时要按当前屏幕重新定
+    Set-EnvValue 'BOX_SCALE' (Get-RecommendedBoxScale)
 
     Ensure-Identity
     Write-Host ""
@@ -1783,7 +2049,7 @@ function Start-Box([bool]$OpenBrowser = $true) {
     # Docker 虚拟机里有 DMI 硬件信息时，启用伪造覆盖层
     Remove-Item -LiteralPath (Join-Path $Root 'compose.override.yaml') -ErrorAction SilentlyContinue
     Invoke-Compose run --rm --no-deps -T --entrypoint test desktop -d /sys/devices/virtual/dmi/id *> $null
-    if ($LASTEXITCODE -eq 0) { Copy-Item (Join-Path $Root 'compose.dmi.yaml') (Join-Path $Root 'compose.override.yaml') -Force }
+    if ($LASTEXITCODE -eq 0) { Copy-Item -LiteralPath (Join-Path $Root 'compose.dmi.yaml') -Destination (Join-Path $Root 'compose.override.yaml') -Force }
 
     # 项目改名前（ClaudeBox）的旧容器属于 compose 项目 claudebox：先移除，否则会抢同一个端口（数据卷保留）
     if ($script:CurrentInstance -eq 'default') {
@@ -1870,10 +2136,10 @@ if ($Auto -and -not $Instance -and $Action -eq 'start') {
         $Instance = $exist[0]
         foreach ($nm in $exist) { Use-Instance $nm; if (Test-ServiceRunning 'desktop') { $Instance = $nm; break } }
         Write-Host "  本机已有环境 $Instance，直接使用它，不再新建（确实要另建一套默认环境时，加 -Instance default）" -ForegroundColor Cyan
-        if ($Proxy -or $Node -or $PureIsolation) {
+        if ($Proxy -or $Node -or $Wg -or $PureIsolation) {
             Write-Host "  ⚠ 已有环境保持原来的出口和互通设置，本次传入的出口、隔离参数没有生效；要更换出口请在启动器里操作" -ForegroundColor Yellow
         }
-        $Proxy = ''; $Node = ''; $SubNode = ''; $PureIsolation = $false
+        $Proxy = ''; $Node = ''; $SubNode = ''; $Wg = ''; $PureIsolation = $false
     }
 }
 
@@ -1897,7 +2163,7 @@ if ($OtherInstance) {
     # 该环境有自己的配置，直接继续
 } elseif (-not (Test-Path -LiteralPath $SingBox) -and (Test-Path -LiteralPath $SingBoxExample)) {
     Use-Instance 'default'
-    if ((Get-EnvValue 'PROXY_MODE') -eq 'node' -and (Get-EnvValue 'PROXY_NODE_URL')) {
+    if (((Get-EnvValue 'PROXY_MODE') -eq 'node' -and (Get-EnvValue 'PROXY_NODE_URL')) -or (Get-EnvValue 'PROXY_WG_URL')) {
         Ensure-Docker
         Sync-OutletFromEnv
     } elseif ($Auto) {
@@ -1909,7 +2175,7 @@ if ($OtherInstance) {
         Write-Host "  容器的全部流量会经内置 sing-box 透明网关 + 内核断流开关 100% 全局转发（断线即断网，绝不漏真实 IP）。"
         Set-OutletInteractive $SingBox '7890'
     }
-} elseif ($Auto -and ($Proxy -or $Node) -and (-not $Instance -or $Instance -eq 'default') -and $Action -ne 'new-instance') {
+} elseif ($Auto -and ($Proxy -or $Node -or $Wg) -and (-not $Instance -or $Instance -eq 'default') -and $Action -ne 'new-instance') {
     Use-Instance 'default'
     Set-OutletAuto $SingBox
 }
@@ -2167,6 +2433,11 @@ if ($Action -eq 'config') {
     }
 }
 Start-Box (-not $Auto)
+if ($Action -eq 'rebuild') {
+    # 镜像构建和桌面重启都成功后才清掉提醒。
+    try { [IO.File]::Delete((Join-Path $Root '.launcher-image-stale')) }
+    catch { Fail '重建完成，但无法清除更新提醒，请检查目录权限' }
+}
 if ($Auto) {
     $port = Get-EnvValue 'DESKTOP_PORT'; if (-not $port) { $port = '3000' }
     Write-Host "GoldCage 自动部署完成：http://127.0.0.1:$port" -ForegroundColor Green

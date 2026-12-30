@@ -9,11 +9,16 @@ start_or_reuse_launcher() {
   local state_file="$PWD/.launcher-state" pid="" port="" _
   if [ -f "$state_file" ]; then
     IFS=: read -r pid port <"$state_file"
-    if [ -n "$pid" ] && [ -n "$port" ] && kill -0 "$pid" 2>/dev/null \
-       && curl -fsSL -m 1 "http://127.0.0.1:${port}/api/ping" >/dev/null 2>&1; then
-      LAUNCHER_URL="http://127.0.0.1:${port}"
-      return 0
-    fi
+    # 服务一次只处理一个请求，检测出口等操作会让它十几秒不回应：进程还在就等它，不另起一个
+    for _ in $(seq 1 60); do
+      [ -n "$pid" ] && [ -n "$port" ] || break
+      case "$(ps -p "$pid" -o command= 2>/dev/null)" in *launcher/server.pl*) ;; *) break ;; esac
+      if curl -fsSL -m 1 "http://127.0.0.1:${port}/api/ping" >/dev/null 2>&1; then
+        LAUNCHER_URL="http://127.0.0.1:${port}"
+        return 0
+      fi
+      sleep 0.2
+    done
     rm -f "$state_file"
   fi
 
@@ -50,9 +55,15 @@ open_or_reload_launcher_window() {
 start_or_reuse_launcher
 install_goldcage_app
 
-# 双击 .command 打开时改由应用来开窗口，程序坞里才会有 GoldCage 图标；应用自己调用时（GC_FROM_APP=1）直接开窗口
-if [ "${NO_BROWSER:-0}" != "1" ] && { [ "${GC_FROM_APP:-0}" = 1 ] || ! open "$GOLDCAGE_APP_PATH" 2>/dev/null; }; then
-  open_or_reload_launcher_window "${LAUNCHER_URL}"
+# 原生独立应用已就绪时直接唤起 GoldCage.app（独立进程与菜单栏，不再套用浏览器窗口）；仅在无编译器回退小程序时才借用浏览器窗口
+if [ "${NO_BROWSER:-0}" != "1" ]; then
+  if [ -x "${GOLDCAGE_APP_PATH:-}/Contents/MacOS/GoldCage" ]; then
+    if [ "${GC_FROM_APP:-0}" != "1" ]; then
+      open -a "$GOLDCAGE_APP_PATH" 2>/dev/null || open_or_reload_launcher_window "${LAUNCHER_URL}"
+    fi
+  elif [ "${GC_FROM_APP:-0}" = "1" ] || ! open "$GOLDCAGE_APP_PATH" 2>/dev/null; then
+    open_or_reload_launcher_window "${LAUNCHER_URL}"
+  fi
 fi
 
 echo "✓ GoldCage 启动器已就绪：${LAUNCHER_URL}"

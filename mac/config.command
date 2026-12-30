@@ -13,10 +13,11 @@ sb="$(instance_singbox_path)"
 cur_mode="$(get_env PROXY_MODE)"; cur_mode="${cur_mode:-port}"
 cur_port="$(get_env PROXY_PORT)"
 cur_node="$(get_env PROXY_NODE_URL)"
+cur_wg="$(get_env PROXY_WG_URL)"
 
 echo
 echo "======== 修改实例 ${INSTANCE} 的配置 ========"
-echo "  当前网络出口模式：${cur_mode}$( [ "$cur_mode" = "node" ] && [ -n "$cur_node" ] && printf '（独立节点/订阅直连）' || printf '%s' "${cur_port:+（端口 $cur_port）}" )"
+echo "  当前网络出口模式：${cur_mode}$( [ "$cur_mode" = "node" ] && [ -n "$cur_node" ] && printf '（独立节点/订阅直连）' || printf '%s' "${cur_port:+（端口 $cur_port）}" )${cur_wg:+ + WireGuard 三层落地}"
 echo
 echo "  [1] 修改网络出口（更换 VPN 节点/订阅链接，或切回本机代理端口模式）"
 echo "  [2] 修改数据目录与宿主机互通（共享目录 / hostrun）"

@@ -11,7 +11,11 @@ use JSON::PP qw(encode_json decode_json);
 use POSIX qw(:sys_wait_h strftime);
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
+use File::Path qw(make_path);
 use File::Temp qw(tempfile);
+use Fcntl qw(:flock);
+use MIME::Base64 qw(encode_base64 decode_base64);
+use Math::BigInt;
 
 binmode(STDOUT, ':utf8');
 binmode(STDERR, ':utf8');
@@ -74,7 +78,7 @@ $SIG{PIPE} = 'IGNORE';
 
 my $server;
 my $PORT = $REQ_PORT;
-for (my $try = 0; $try < 40; $try++) {
+for (my $try = 0; $try < ($ENV{GC_RESTART} ? 1 : 40); $try++) {
     $server = IO::Socket::INET->new(
         LocalAddr => '127.0.0.1',
         LocalPort => $PORT,
@@ -86,6 +90,7 @@ for (my $try = 0; $try < 40; $try++) {
     $PORT++;
 }
 die "无法在 127.0.0.1 绑定启动器端口\n" unless $server;
+$PORT = $server->sockport;
 
 if (open(my $sf, '>:raw', fs_bytes($STATE_FILE))) {
     chmod(0600, fs_bytes($STATE_FILE));
@@ -147,16 +152,16 @@ sub write_env_key {
 sub mask_node_url {
     my ($u) = @_;
     return '' unless defined $u && length $u;
-    if ($u =~ m{^([a-zA-Z0-9+.-]+://)([^@#\?]+)\@(.+)$}) {
-        return "${1}***\@$3";
-    }
-    if ($u =~ m{^(vmess://)(.{10}).+$}i) {
+    my $m = $u;
+    if ($m =~ m{^([a-zA-Z0-9+.-]+://)([^@#\?]+)\@(.+)$}) {
+        $m = "${1}***\@$3";
+    } elsif ($m =~ m{^(vmess://)(.{10}).+$}i) {
         return "${1}${2}...";
-    }
-    if ($u =~ m{^(https?://[^/\?]+)(/.*)$}i) {
+    } elsif ($m =~ m{^(https?://[^/\?]+)(/.*)$}i) {
         return "${1}/***";
     }
-    return $u;
+    $m =~ s/((?:[?&])(?:presharedkey|pre_shared_key|psk|privatekey|private_key)=)[^&#]+/${1}***/gi;
+    return $m;
 }
 
 sub shell_quote {
@@ -174,34 +179,86 @@ sub run_bash_capture {
     return ($rc, dec_utf8($out));
 }
 
-sub start_async_task {
-    my ($bash_body) = @_;
-    my $tid = sprintf("t_%d_%04d", time(), int(rand(10000)));
-    my $log_file  = "$TASK_DIR/$tid.log";
-    my $code_file = "$TASK_DIR/$tid.exit";
-    if (open(my $lf, '>:raw', fs_bytes($log_file))) { close($lf); }
-
+my $client;
+sub detach {
+    my ($log, $work) = @_;
     my $pid = fork();
-    if (defined($pid) && $pid == 0) {
+    return 0 unless defined $pid;
+    if (!$pid) {
+        # 后台任务不能占着监听端口或当前请求，否则原端口无法重启。
+        close($server);
+        close($client);
+        POSIX::setsid() >= 0 or POSIX::_exit(1);
+        open(STDIN, '<', '/dev/null') or POSIX::_exit(1);
+        open(STDOUT, '>>:raw', fs_bytes($log)) or POSIX::_exit(1);
+        open(STDERR, '>&STDOUT') or POSIX::_exit(1);
         my $grand = fork();
-        if (defined($grand) && $grand == 0) {
-            close($server);
-            open(STDIN,  '<', '/dev/null');
-            open(STDOUT, '>>:raw', fs_bytes($log_file));
-            open(STDERR, '>&STDOUT');
-            chdir(fs_bytes($ROOT));
-            my $rc = system('/bin/bash', '-c', fs_bytes($bash_body));
-            my $exit_code = ($rc == -1) ? 1 : ($rc >> 8);
-            if (open(my $cf, '>:raw', fs_bytes($code_file))) {
-                print $cf "$exit_code\n";
-                close($cf);
-            }
-            POSIX::_exit(0);
+        POSIX::_exit(1) unless defined $grand;
+        $work->() unless $grand;
+        POSIX::_exit(0);
+    }
+    waitpid($pid, 0);
+    return $? == 0;
+}
+
+# 在子进程里处理当前请求；子进程用完请求连接后直接退出，不执行主进程的清理。
+sub respond_in_background {
+    my ($work) = @_;
+    my $pid = fork();
+    return 0 unless defined $pid;
+    if (!$pid) {
+        close($server);
+        my $grand = fork();
+        POSIX::_exit(1) unless defined $grand;
+        if (!$grand) {
+            eval { $work->() };
+            close($client);
         }
         POSIX::_exit(0);
     }
-    waitpid($pid, 0) if defined $pid;
+    waitpid($pid, 0);
+    return $? == 0;
+}
+
+sub start_async_task {
+    my ($bash_body, $kind) = @_;
+    my $prefix = $kind || 't';
+    my ($lock, $log) = tempfile("${prefix}_" . time() . "_XXXXXXXX", DIR => fs_bytes($TASK_DIR), SUFFIX => '.log');
+    my ($tid) = $log =~ m{/([^/]+)\.log\z};
+    my $code = fs_bytes("$TASK_DIR/$tid.exit");
+    # 在返回任务号前就持锁。子进程异常退出，系统也会释放锁，不会被旧日志永久卡住。
+    flock($lock, LOCK_EX) or die "无法锁定任务日志\n";
+    my $started = detach($log, sub {
+        my $rc = system('/bin/bash', '-c', fs_bytes($bash_body));
+        my $exit_code = ($rc == -1 || ($rc & 127)) ? 1 : ($rc >> 8);
+        if (open(my $cf, '>:raw', "$code.tmp")) {
+            print $cf "$exit_code\n" and close($cf) and rename("$code.tmp", $code);
+        }
+    });
+    die "无法启动任务\n" unless $started;
     return $tid;
+}
+
+sub task_response {
+    my $tid = eval { start_async_task(@_) };
+    return { ok => JSON::PP::false, error => '无法启动任务，请检查文件夹权限和磁盘空间' } unless $tid;
+    return { ok => JSON::PP::true, task_id => $tid };
+}
+
+sub task_running {
+    my ($tid) = @_;
+    return 0 if f_exists("$TASK_DIR/$tid.exit");
+    open(my $fh, '<', fs_bytes("$TASK_DIR/$tid.log")) or return 0;
+    return !flock($fh, LOCK_SH | LOCK_NB);
+}
+
+sub busy {
+    my ($prefix) = @_;
+    opendir(my $dir, fs_bytes($TASK_DIR)) or return 0;
+    while (my $file = readdir($dir)) {
+        return 1 if $file =~ /\A(\Q$prefix\E\w+)\.log\z/ && task_running($1);
+    }
+    return 0;
 }
 
 sub get_project_prefix {
@@ -214,16 +271,38 @@ sub get_project_prefix {
 
 sub parse_singbox_summary {
     my ($sb_path) = @_;
-    return ('', '', '') unless f_exists($sb_path);
+    return ('', '', '', '') unless f_exists($sb_path);
     my $raw = read_file_utf8($sb_path);
     my $j = eval { decode_json(fs_bytes($raw)) };
-    return ('', '', '') unless ref($j) eq 'HASH' && ref($j->{outbounds}) eq 'ARRAY' && @{ $j->{outbounds} };
-    my $ob = $j->{outbounds}[0];
-    my $proto = $ob->{type} // '';
-    my $srv   = $ob->{server} // '';
-    my $prt   = $ob->{server_port} // (ref($ob->{server_ports}) eq 'ARRAY' ? join(',', @{ $ob->{server_ports} }) : '');
-    my $ep    = ($srv eq 'host.docker.internal') ? "127.0.0.1:$prt" : ($srv ? "$srv:$prt" : '');
-    return ($proto, $ep, $ob->{tag} // '');
+    return ('', '', '', '') unless ref($j) eq 'HASH';
+
+    my ($fproto, $fep, $ftag) = ('', '', '');
+    if (ref($j->{outbounds}) eq 'ARRAY' && @{ $j->{outbounds} }) {
+        my $ob = $j->{outbounds}[0];
+        $fproto = $ob->{type} // '';
+        my $srv = $ob->{server} // '';
+        my $prt = $ob->{server_port} // (ref($ob->{server_ports}) eq 'ARRAY' ? join(',', @{ $ob->{server_ports} }) : '');
+        $fep  = ($srv eq 'host.docker.internal') ? "127.0.0.1:$prt" : ($srv ? "$srv:$prt" : '');
+        $ftag = $ob->{tag} // '';
+    }
+
+    if (ref($j->{endpoints}) eq 'ARRAY' && @{ $j->{endpoints} }) {
+        my ($wge) = grep { ($_->{tag} // '') eq 'upstream-proxy' } @{ $j->{endpoints} };
+        $wge ||= $j->{endpoints}[-1];
+        if (ref($wge) eq 'HASH' && lc($wge->{type} // '') eq 'wireguard') {
+            my $p0 = (ref($wge->{peers}) eq 'ARRAY' && @{ $wge->{peers} }) ? $wge->{peers}[0] : {};
+            my $wsrv = $p0->{address} // '';
+            my $wprt = $p0->{port} // '';
+            my $wep  = ($wsrv eq 'host.docker.internal') ? "127.0.0.1:$wprt" : ($wsrv ? "$wsrv:$wprt" : '');
+            if (($wge->{detour} // '') && $fproto) {
+                my $disp_ep = ($wep && $fep) ? "$wep (经 $fep)" : ($wep || $fep);
+                return ("wireguard+$fproto", $disp_ep, ($wge->{tag} // ''), $fproto);
+            }
+            return ('wireguard', $wep, ($wge->{tag} // ''), 'wireguard');
+        }
+    }
+
+    return ($fproto, $fep, $ftag, $fproto);
 }
 
 my %ENV_REGISTRY;
@@ -317,6 +396,59 @@ sub discover_docker_projects {
 
 my @SHARED_DIRS = qw(skills_dir desktop_dir downloads_dir code_dir);
 
+sub host_default_dirs {
+    my $home = dec_utf8($ENV{HOME} // '');
+    $home =~ s{/+\z}{};
+    return { code_dir => '', desktop_dir => '', downloads_dir => '', skills_dir => '' } unless length $home;
+    return {
+        code_dir      => "$home/code",
+        desktop_dir   => (d_exists("$home/Desktop")   ? "$home/Desktop"   : ''),
+        downloads_dir => (d_exists("$home/Downloads") ? "$home/Downloads" : ''),
+        skills_dir    => "$home/.agents/skills",
+    };
+}
+
+sub probe_local_socks5_port {
+    my ($p) = @_;
+    local $SIG{PIPE} = 'IGNORE';
+    my $sock = IO::Socket::INET->new(
+        PeerAddr => '127.0.0.1',
+        PeerPort => $p,
+        Proto    => 'tcp',
+        Timeout  => 0.12,
+    ) or return 0;
+    my $ok = 0;
+    my $w = syswrite($sock, "\x05\x01\x00", 3);
+    if (defined($w) && $w == 3) {
+        my $rin = '';
+        vec($rin, fileno($sock), 1) = 1;
+        if (select($rin, undef, undef, 0.18) > 0) {
+            my $buf = '';
+            my $r = sysread($sock, $buf, 2);
+            $ok = 1 if defined($r) && $r == 2 && ($buf eq "\x05\x00" || $buf eq "\x05\x02");
+        }
+    }
+    close($sock);
+    return $ok;
+}
+
+sub detect_local_proxy_port {
+    my ($prefer_author) = @_;
+    my @cands;
+    push @cands, 3066 if $prefer_author;
+    my $sc = `scutil --proxy 2>/dev/null` // '';
+    while ($sc =~ /(?:SOCKSPort|HTTPPort|HTTPSPort)\s*:\s*(\d{2,5})/g) {
+        push @cands, int($1);
+    }
+    push @cands, (7890, 7897, 7891, 10808, 10809, 20170, 1080, 3066, 6152, 6153);
+    my %seen;
+    for my $p (@cands) {
+        next if !$p || $p < 1 || $p > 65535 || $seen{$p}++;
+        return "$p" if probe_local_socks5_port($p);
+    }
+    return '';
+}
+
 sub env_settings {
     my ($env, $port) = @_;
     my $mem = 8;  # compose.yaml 的 MEM_LIMIT 默认值
@@ -324,11 +456,12 @@ sub env_settings {
         $mem = lc($2) eq 'm' ? int(($1 + 512) / 1024) : int($1);
     }
     return {
-        mem_gb       => $mem,
-        scale        => (($env->{BOX_SCALE} // '') eq '1' ? '1' : '2'),
-        quality      => (lc($env->{BOX_FULLCOLOR} // '') eq 'true' ? 'full' : 'standard'),
-        desktop_port => int($env->{DESKTOP_PORT} || $port),
-        extra_ports  => ($env->{BOX_EXTRA_PORTS} // ''),
+        mem_gb          => $mem,
+        scale           => (($env->{BOX_SCALE} // '') eq '1' ? '1' : '2'),
+        quality         => (lc($env->{BOX_FULLCOLOR} // '') eq 'true' ? 'full' : 'standard'),
+        hostrun_enabled => (($env->{HOSTRUN_ENABLED} // '1') ne '0' ? JSON::PP::true : JSON::PP::false),
+        desktop_port    => int($env->{DESKTOP_PORT} || $port),
+        extra_ports     => ($env->{BOX_EXTRA_PORTS} // ''),
         map { $_ => ($env->{uc $_} // '') } @SHARED_DIRS,
     };
 }
@@ -352,25 +485,29 @@ sub build_instance_record {
     } else {
         $sb_abs = ($nm eq 'default' || $is_ext) ? "$wdir/proxy/sing-box.json" : "$wdir/instances/$nm/sing-box.json";
     }
-    my ($ob_proto, $ob_ep) = parse_singbox_summary($sb_abs);
+    my ($ob_proto, $ob_ep, undef, $base_proto) = parse_singbox_summary($sb_abs);
 
     my $pmode = $env->{PROXY_MODE} || '';
     if (!$pmode) {
         if ($env->{PROXY_NODE_URL}) { $pmode = 'node'; }
-        elsif ($ob_proto && $ob_proto ne 'socks') { $pmode = 'node'; }
+        elsif ($base_proto && $base_proto ne 'socks') { $pmode = 'node'; }
         else { $pmode = 'port'; }
     }
     my $pport = $env->{PROXY_PORT} || '';
-    if (!$pport && $ob_proto eq 'socks' && $ob_ep =~ /:(\d+)$/) { $pport = $1; }
+    if (!$pport && ($base_proto // '') eq 'socks' && $ob_ep =~ /(?:^|经\s*)127\.0\.0\.1:(\d+)/) { $pport = $1; }
     $pport ||= ($proj =~ /^goldcage-author/ ? '3066' : '7890');
 
     my $node_url = $env->{PROXY_NODE_URL} // '';
+    my $wg_url   = $env->{PROXY_WG_URL} // '';
     my $node_label = '';
-    if ($node_url =~ /#(.+)$/) {
-        $node_label = $1;
-        $node_label =~ tr/+/ /;
-        $node_label =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
-        $node_label = dec_utf8($node_label);
+    for my $u ($wg_url, $node_url) {
+        if ($u =~ /#(.+)$/) {
+            $node_label = $1;
+            $node_label =~ tr/+/ /;
+            $node_label =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
+            $node_label = dec_utf8($node_label);
+            last if length $node_label;
+        }
     }
 
     my $locked_ip = $env->{BOX_LOCKED_IP} || ($dinfo && $dinfo->{live_ip}) || $cenv->{BOX_LOCKED_IP} || '';
@@ -405,6 +542,7 @@ sub build_instance_record {
         sb_path      => $sb_abs,
         desktop_port => $prt,
         is_ext       => $is_ext,
+        compose_dir  => $dinfo && $dinfo->{workdir},
     };
 
     return {
@@ -425,6 +563,9 @@ sub build_instance_record {
         proxy_node_url        => $node_url,
         proxy_node_url_masked => mask_node_url($node_url),
         proxy_sub_node        => ($env->{PROXY_SUB_NODE} // ''),
+        proxy_wg_url          => $wg_url,
+        proxy_wg_url_masked   => mask_node_url($wg_url),
+        wg_enabled            => ((length($wg_url) || ($ob_proto // '') =~ /\+/) ? JSON::PP::true : JSON::PP::false),
         outlet_proto          => ($ob_proto || ($pmode eq 'port' ? 'socks5' : 'node')),
         outlet_endpoint       => $ob_ep,
         outlet_label          => $node_label,
@@ -453,7 +594,7 @@ sub env_untouched {
 sub default_configured {
     return 1 if f_exists("$ROOT/proxy/sing-box.json");
     my ($env, $tpl) = (read_env_map("$ROOT/.env"), read_env_map("$ROOT/.env.example"));
-    return 1 if length($env->{PROXY_NODE_URL} // '');
+    return 1 if length($env->{PROXY_NODE_URL} // '') || length($env->{PROXY_WG_URL} // '');
     my $vol = $env->{DATA_VOLUME} // '';
     return (length($vol) && $vol ne ($tpl->{DATA_VOLUME} // '')) ? 1 : 0;
 }
@@ -579,6 +720,8 @@ sub build_state {
             running => $run_cnt,
             stopped => $stop_cnt,
         },
+        default_dirs   => host_default_dirs(),
+        detected_port  => detect_local_proxy_port($prefix eq 'goldcage-author'),
         orphan_volumes => \@orphan_vols,
         instances      => \@instances,
     };
@@ -628,6 +771,69 @@ sub handle_start_docker {
 sub need_docker_msg {
     return '还没有安装 Docker Desktop，请先下载安装并打开，再新建或认领环境' unless docker_installed();
     return '请先启动 Docker Desktop，再新建或认领环境（需要检查是否和已有环境冲突）';
+}
+
+sub ensure_default_dir_if_needed {
+    my ($dir) = @_;
+    return if !defined($dir) || ref($dir) || $dir eq '' || d_exists($dir);
+    my $defs = host_default_dirs();
+    for my $v (values %$defs) {
+        if (length($v) && $dir eq $v) {
+            eval { make_path(fs_bytes($dir)) };
+            last;
+        }
+    }
+}
+
+sub handle_pick_folder {
+    my ($body) = @_;
+    my $cur   = ref($body) eq 'HASH' ? ($body->{current} // '') : '';
+    my $label = ref($body) eq 'HASH' ? ($body->{label}   // '') : '';
+    $cur =~ s/^\s+|\s+$//g;
+    my $start = (length($cur) && $cur !~ /[\$"'#\\`:\p{Cc}]/ && d_exists($cur))
+        ? $cur
+        : dec_utf8($ENV{HOME} // '/Users');
+    my $prompt = length($label) ? "选择要映射到隔离桌面的「$label」文件夹" : '选择要映射到隔离桌面的本机文件夹';
+    my $jxa = q{
+      function run(argv) {
+        const app = Application.currentApplication();
+        app.includeStandardAdditions = true;
+        app.activate();
+        const opts = { withPrompt: argv[0] };
+        if (argv[1]) { try { opts.defaultLocation = Path(argv[1]); } catch (e) {} }
+        try {
+          let p = app.chooseFolder(opts).toString();
+          if (p.length > 1) p = p.replace(/\/+$/, "");
+          return "PICKED|" + p;
+        } catch (e) {
+          if (String(e).includes("-128") || /cancel/i.test(String(e))) return "CANCEL";
+          return "ERR|" + String(e);
+        }
+      }
+    };
+    my ($rc, $out) = run_bash_capture('/usr/bin/osascript -l JavaScript -e ' . shell_quote($jxa) . ' ' . shell_quote($prompt) . ' ' . shell_quote($start));
+    $out =~ s/\r?\n+\z//;
+    if ($out =~ /^PICKED\|(.+)$/m) {
+        my $picked = $1;
+        my $err = settings_dir_error($picked);
+        return { ok => JSON::PP::false, error => $err } if $err;
+        return { ok => JSON::PP::true, path => $picked };
+    }
+    if ($out =~ /^CANCEL$/m) {
+        return { ok => JSON::PP::true, cancelled => JSON::PP::true };
+    }
+    return { ok => JSON::PP::false, error => '未能打开系统文件夹选择窗口，也可直接粘贴文件夹路径' };
+}
+
+sub handle_open_dir {
+    my ($body) = @_;
+    my $dir = ref($body) eq 'HASH' ? ($body->{path} // '') : '';
+    $dir =~ s/^\s+|\s+$//g;
+    return { ok => JSON::PP::false, error => '目录路径为空' } unless length $dir;
+    my $err = settings_dir_error($dir);
+    return { ok => JSON::PP::false, error => $err } if $err;
+    my ($rc, $out) = run_bash_capture('open -- ' . shell_quote($dir));
+    return $rc == 0 ? { ok => JSON::PP::true } : { ok => JSON::PP::false, error => "无法在访达中打开：$out" };
 }
 
 sub settings_error {
@@ -732,16 +938,20 @@ sub handle_settings {
     $errors{desktop_port} = '桌面端口请填写 1024–65535 之间的整数'
         unless encode_json($port) =~ /\A[0-9]+\z/ && $port >= 1024 && $port <= 65535;
     my @extra = settings_extra_ports($body->{extra_ports}, $errors{desktop_port} ? 0 : $port, \%errors);
+    my $cur_hr = (($env->{HOSTRUN_ENABLED} // '1') ne '0') ? 1 : 0;
+    my $want_hr = exists($body->{hostrun_enabled}) ? ($body->{hostrun_enabled} ? 1 : 0) : $cur_hr;
     my @dirs;
-    if (($env->{HOSTRUN_ENABLED} // '1') ne '0') {
-        for my $field (@SHARED_DIRS) {
-            my $err = settings_dir_error($body->{$field});
-            $errors{$field} = $err if $err;
-        }
-        if (!%errors && grep { $body->{$_} ne $cur->{$_} } @SHARED_DIRS) {
-            @dirs = (map { uc($_) . "=$body->{$_}" } @SHARED_DIRS);
-            push @dirs, 'BOX_DIRS_SET=1';
-        }
+    for my $field (@SHARED_DIRS) {
+        next unless exists $body->{$field};
+        ensure_default_dir_if_needed($body->{$field});
+        my $err = settings_dir_error($body->{$field});
+        $errors{$field} = $err if $err;
+    }
+    # 开关互通时也要记下目录选择：否则留空的目录会在下次启动时被填回默认路径
+    if (!%errors && ($want_hr != $cur_hr
+        || grep { exists($body->{$_}) && ($body->{$_} // '') ne ($cur->{$_} // '') } @SHARED_DIRS)) {
+        @dirs = (map { uc($_) . '=' . ((exists($body->{$_}) ? $body->{$_} : $cur->{$_}) // '') } @SHARED_DIRS);
+        push @dirs, 'BOX_DIRS_SET=1';
     }
     return settings_error('请检查填写的环境设置', \%errors) if %errors;
     return settings_error('无法检查 Docker 端口，请稍后重试') unless check_settings_ports($t, $port, \@extra, \%errors);
@@ -751,6 +961,7 @@ sub handle_settings {
     push @lines, "MEM_LIMIT=${mem}g" if $mem != $cur->{mem_gb};
     push @lines, "BOX_SCALE=$scale" if $scale ne $cur->{scale};
     push @lines, 'BOX_FULLCOLOR=' . ($quality eq 'full' ? 'true' : 'false') if $quality ne $cur->{quality};
+    push @lines, "HOSTRUN_ENABLED=$want_hr" if $want_hr != $cur_hr;
     push @lines, "DESKTOP_PORT=$port" if $port != $cur->{desktop_port};
     my $extra = join(',', @extra);
     push @lines, "BOX_EXTRA_PORTS=$extra" if $extra ne $cur->{extra_ports};
@@ -803,28 +1014,232 @@ sub handle_parse_sub {
     return { ok => JSON::PP::true, nodes => \@nodes };
 }
 
+# 纯 Perl 标准库实现 RFC 7748 X25519 密钥对派生（零外部二进制依赖，兼容 macOS 自带 LibreSSL）
+sub generate_x25519_keypair {
+    open(my $ufh, '<:raw', '/dev/urandom') or die "无法读取 /dev/urandom: $!\n";
+    my $raw = '';
+    my $got = read($ufh, $raw, 32);
+    close($ufh);
+    die "读取随机数不足 32 字节\n" unless defined($got) && $got == 32;
+
+    my @k = unpack('C32', $raw);
+    $k[0]  &= 248;
+    $k[31]  = ($k[31] & 127) | 64;
+    my $priv_b64 = encode_base64(pack('C32', @k), '');
+
+    my $P   = (Math::BigInt->bone() << 255) - 19;
+    my $A24 = Math::BigInt->new(121665);
+    my $x_1 = Math::BigInt->new(9);
+    my $x_2 = Math::BigInt->bone();
+    my $z_2 = Math::BigInt->bzero();
+    my $x_3 = Math::BigInt->new(9);
+    my $z_3 = Math::BigInt->bone();
+    my $swap = 0;
+
+    for (my $t = 254; $t >= 0; $t--) {
+        my $k_t = ($k[$t >> 3] >> ($t & 7)) & 1;
+        $swap ^= $k_t;
+        if ($swap) {
+            ($x_2, $x_3) = ($x_3, $x_2);
+            ($z_2, $z_3) = ($z_3, $z_2);
+        }
+        $swap = $k_t;
+        my $A  = ($x_2 + $z_2) % $P;
+        my $AA = ($A * $A) % $P;
+        my $B  = ($x_2 - $z_2) % $P; $B += $P if $B->is_neg();
+        my $BB = ($B * $B) % $P;
+        my $E  = ($AA - $BB) % $P;   $E += $P if $E->is_neg();
+        my $C  = ($x_3 + $z_3) % $P;
+        my $D  = ($x_3 - $z_3) % $P; $D += $P if $D->is_neg();
+        my $DA = ($D * $A) % $P;
+        my $CB = ($C * $B) % $P;
+        my $sum = ($DA + $CB) % $P;
+        $x_3 = ($sum * $sum) % $P;
+        my $dif = ($DA - $CB) % $P;  $dif += $P if $dif->is_neg();
+        $z_3 = ($x_1 * (($dif * $dif) % $P)) % $P;
+        $x_2 = ($AA * $BB) % $P;
+        $z_2 = ($E * (($AA + $A24 * $E) % $P)) % $P;
+    }
+    if ($swap) {
+        ($x_2, $x_3) = ($x_3, $x_2);
+        ($z_2, $z_3) = ($z_3, $z_2);
+    }
+
+    my $z_inv = $z_2->copy()->bmodpow($P - 2, $P);
+    my $res   = ($x_2 * $z_inv) % $P;
+    my $hex   = $res->as_hex();
+    $hex =~ s/^0x//i;
+    $hex = ('0' x (64 - length($hex))) . $hex if length($hex) < 64;
+    my @pub = reverse map { hex($_) } ($hex =~ /(..)/g);
+    my $pub_b64 = encode_base64(pack('C32', @pub), '');
+    return ($priv_b64, $pub_b64);
+}
+
+sub handle_generate_warp {
+    my ($body) = @_;
+    $body = {} unless ref($body) eq 'HASH';
+    my ($priv_b64, $pub_b64) = eval { generate_x25519_keypair() };
+    return { ok => JSON::PP::false, error => "生成 WireGuard 密钥失败：$@" } unless $priv_b64 && $pub_b64;
+
+    my $tos = strftime('%Y-%m-%dT%H:%M:%S.000Z', gmtime());
+    my $payload = encode_json({
+        key           => $pub_b64,
+        install_id    => '',
+        fcm_token     => '',
+        tos           => $tos,
+        model         => 'PC',
+        serial_number => '',
+        locale        => 'en_US',
+    });
+    my $reg_url = 'https://api.cloudflareclient.com/v0a2158/reg';
+    my $curl_hdrs = "-H 'Content-Type: application/json' -H 'Accept: application/json' -H 'CF-Client-Version: a-6.10-2158' -H 'User-Agent: okhttp/3.12.1'";
+
+    my $resp_raw = '';
+    my $try_curl = sub {
+        my ($extra) = @_;
+        my ($rc, $out) = run_bash_capture("curl -fsSL -m 8 $extra -X POST $curl_hdrs --data " . shell_quote($payload) . " " . shell_quote($reg_url) . " 2>/dev/null");
+        return ($rc == 0 && $out =~ /"config"\s*:/) ? $out : '';
+    };
+
+    # 1) 优先宿主机直连（含宿主机已开 TUN 模式）
+    $resp_raw = $try_curl->('');
+
+    # 2) 若直连受阻，借道表单当前填写的前置代理端口或前置独立节点
+    if (!$resp_raw) {
+        my $mode = $body->{mode} // '';
+        if ($mode eq 'port' && defined($body->{port})) {
+            my $p = $body->{port};
+            $p =~ s/^\s+|\s+$//g; $p =~ s{^[A-Za-z0-9+.-]+://}{}; $p =~ s{/\z}{};
+            my $px = ($p =~ /^\d{1,5}$/) ? "127.0.0.1:$p" : ($p =~ /^([A-Za-z0-9.-]+):(\d{1,5})$/ ? "$1:$2" : '');
+            $px =~ s/^(?:host\.docker\.internal|localhost):/127.0.0.1:/i if $px;
+            $resp_raw = $try_curl->('--socks5-hostname ' . shell_quote($px)) if $px;
+        } elsif ($mode eq 'node' && length($body->{node_url} // '') && ($body->{node_url} !~ /\[Interface\]/i)) {
+            my $nurl = $body->{node_url};
+            my $subn = $body->{sub_node} // '';
+            my $script = "set -e; cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; "
+                       . "tmp_sb=\$(mktemp); trap 'stop_singbox_bridge; rm -f \"\$tmp_sb\"' EXIT; "
+                       . "render_node_url_to_singbox " . shell_quote($nurl) . " " . shell_quote($subn) . " \"\$tmp_sb\" 0 >/dev/null 2>&1 || exit 2; "
+                       . "start_singbox_bridge \"\$tmp_sb\" || exit 2; "
+                       . "curl -fsSL -m 9 --socks5-hostname \"127.0.0.1:\$BRIDGE_PORT\" -X POST $curl_hdrs --data " . shell_quote($payload) . " " . shell_quote($reg_url) . " 2>/dev/null";
+            my ($rc, $out) = run_bash_capture($script);
+            $resp_raw = $out if $rc == 0 && $out =~ /"config"\s*:/;
+        }
+    }
+
+    # 3) 尝试自动识别的本机 SOCKS5 代理端口
+    if (!$resp_raw) {
+        my $det = detect_local_proxy_port(get_project_prefix() eq 'goldcage-author');
+        $resp_raw = $try_curl->('--socks5-hostname ' . shell_quote("127.0.0.1:$det")) if $det;
+    }
+
+    # 4) 尝试借道正在运行的隔离桌面容器隧道
+    if (!$resp_raw) {
+        my ($crc, $cid) = run_bash_capture(q{docker ps --filter "label=com.docker.compose.service=desktop" --format '{{.ID}}' 2>/dev/null | head -n1});
+        $cid =~ s/\s+//g if defined $cid;
+        if ($crc == 0 && length $cid) {
+            my ($rc, $out) = run_bash_capture("docker exec " . shell_quote($cid) . " sh -c " . shell_quote("curl -fsSL -m 8 -X POST $curl_hdrs --data " . shell_quote($payload) . " " . shell_quote($reg_url)) . " 2>/dev/null");
+            $resp_raw = $out if $rc == 0 && $out =~ /"config"\s*:/;
+        }
+    }
+
+    return { ok => JSON::PP::false, error => '连接 Cloudflare 注册接口失败，请先打开本机代理或先在上方填好前置节点后再试' }
+        unless length $resp_raw;
+
+    my $data = eval { decode_json(fs_bytes($resp_raw)) };
+    my $cfg  = (ref($data) eq 'HASH' && ref($data->{config}) eq 'HASH') ? $data->{config} : undef;
+    return { ok => JSON::PP::false, error => 'Cloudflare 返回的数据格式异常，请稍后重试' } unless $cfg;
+
+    my $v4 = $cfg->{interface}{addresses}{v4} // '';
+    my $v6 = $cfg->{interface}{addresses}{v6} // '';
+    return { ok => JSON::PP::false, error => 'Cloudflare 未返回有效的隧道内网地址' } unless length $v4;
+    $v4 .= '/32'  unless $v4 =~ m{/};
+    $v6 .= '/128' if length($v6) && $v6 !~ m{/};
+
+    my $peer0 = (ref($cfg->{peers}) eq 'ARRAY' && @{ $cfg->{peers} }) ? $cfg->{peers}[0] : {};
+    my $peer_pub = $peer0->{public_key} || 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
+    my $ep_host  = $peer0->{endpoint}{host} || 'engage.cloudflareclient.com:2408';
+    $ep_host =~ s/:0\z/:2408/;
+    $ep_host .= ':2408' unless $ep_host =~ /:\d+\z/;
+
+    my @reserved;
+    if (length($cfg->{client_id} // '')) {
+        my $cid_bytes = decode_base64($cfg->{client_id});
+        if (length($cid_bytes) >= 3) {
+            @reserved = unpack('C3', substr($cid_bytes, 0, 3));
+        }
+    }
+
+    my $addr_line = length($v6) ? "$v4, $v6" : $v4;
+    my $res_line  = (@reserved == 3) ? "Reserved = [" . join(', ', @reserved) . "]\n" : '';
+    my $conf = "# Cloudflare-WARP\n"
+             . "[Interface]\n"
+             . "PrivateKey = $priv_b64\n"
+             . "Address = $addr_line\n"
+             . "DNS = 1.1.1.1\n"
+             . "MTU = 1280\n\n"
+             . "[Peer]\n"
+             . "PublicKey = $peer_pub\n"
+             . "Endpoint = $ep_host\n"
+             . "AllowedIPs = 0.0.0.0/0, ::/0\n"
+             . $res_line;
+
+    return {
+        ok       => JSON::PP::true,
+        conf     => $conf,
+        endpoint => $ep_host,
+        address  => $v4,
+    };
+}
+
 sub handle_precheck {
     my ($body) = @_;
-    my $mode = $body->{mode} // 'node';
-    my $port = $body->{port} // '7890';
-    my $nurl = $body->{node_url} // '';
-    my $subn = $body->{sub_node} // '';
+    my $mode  = $body->{mode} // 'node';
+    my $port  = $body->{port} // '7890';
+    my $nurl  = $body->{node_url} // '';
+    my $subn  = $body->{sub_node} // '';
+    my $wgraw = $body->{wg_url} // '';
+    $wgraw =~ s/^\s+|\s+$//g;
 
     my $script = "set -e; cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; "
-               . "tmp_sb=\$(mktemp); trap 'stop_singbox_bridge; rm -f \"\$tmp_sb\"' EXIT; ";
+               . "tmp_sb=\$(mktemp); tmp_wg=\$(mktemp); trap 'stop_singbox_bridge; rm -f \"\$tmp_sb\" \"\$tmp_wg\"' EXIT; "
+               . "WG_URI=''; ";
+    if (length $wgraw) {
+        $script .= "printf '%s\\n' " . shell_quote($wgraw) . " >\"\$tmp_wg\"; "
+                 . "if ! WG_URI=\$(perl proxy/render-singbox.pl --normalize-wg --wg-file \"\$tmp_wg\" 2>&1); then "
+                 . "  echo \"ERR:\$WG_URI\"; exit 2; "
+                 . "fi; ";
+    }
     if ($mode eq 'node') {
-        $script .= "render_node_url_to_singbox " . shell_quote($nurl) . " " . shell_quote($subn) . " \"\$tmp_sb\" 0 >/dev/null || { echo 'ERR:无法解析该节点或订阅链接'; exit 2; }; "
+        $script .= "if ! render_node_url_to_singbox " . shell_quote($nurl) . " " . shell_quote($subn) . " \"\$tmp_sb\" 0 \"\$WG_URI\" >/dev/null 2>\"\$tmp_wg.err\"; then "
+                 . "  err_msg=\$(head -n1 \"\$tmp_wg.err\" 2>/dev/null || true); rm -f \"\$tmp_wg.err\"; "
+                 . "  echo \"ERR:\${err_msg:-无法解析该节点或订阅链接}\"; exit 2; "
+                 . "fi; rm -f \"\$tmp_wg.err\"; "
                  . "docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <\"\$tmp_sb\" >/dev/null 2>&1 || { echo 'ERR:节点参数未通过 sing-box 校验'; exit 2; }; "
                  . "start_singbox_bridge \"\$tmp_sb\" || { echo 'ERR:无法启动测试容器（请确认 Docker Desktop 已运行）'; exit 2; }; "
                  . "TEST_PROXY=\"127.0.0.1:\$BRIDGE_PORT\"; SUMMARY=\"\$RENDERED_NODE_SUMMARY\"; ";
     } else {
         $script .= "ans=" . shell_quote($port) . "; ans=\"\${ans// /}\"; ans=\"\${ans#*://}\"; ans=\"\${ans%/}\"; "
-                 . "if [[ \"\$ans\" =~ ^[0-9]{1,5}\$ ]]; then TEST_PROXY=\"127.0.0.1:\$ans\"; SUMMARY=\"本机端口 \$ans\"; "
-                 . "elif [[ \"\$ans\" =~ ^([A-Za-z0-9.-]+):([0-9]{1,5})\$ ]]; then h=\"\${BASH_REMATCH[1]}\"; p=\"\${BASH_REMATCH[2]}\"; [ \"\$h\" = host.docker.internal ] || [ \"\$h\" = localhost ] && h=127.0.0.1; TEST_PROXY=\"\$h:\$p\"; SUMMARY=\"\$h:\$p\"; "
+                 . "if [[ \"\$ans\" =~ ^[0-9]{1,5}\$ ]]; then TEST_PROXY=\"127.0.0.1:\$ans\"; PORT_SPEC=\"host.docker.internal:\$ans\"; SUMMARY=\"本机端口 \$ans\"; "
+                 . "elif [[ \"\$ans\" =~ ^([A-Za-z0-9.-]+):([0-9]{1,5})\$ ]]; then h=\"\${BASH_REMATCH[1]}\"; p=\"\${BASH_REMATCH[2]}\"; PORT_SPEC=\"\$h:\$p\"; [ \"\$h\" = host.docker.internal ] || [ \"\$h\" = localhost ] && h=127.0.0.1; TEST_PROXY=\"\$h:\$p\"; SUMMARY=\"\$h:\$p\"; "
                  . "else echo 'ERR:端口格式无效（填如 7890 或 IP:端口）'; exit 2; fi; ";
+        if (length $wgraw) {
+            $script .= "if ! render_port_to_singbox \"\$PORT_SPEC\" \"\$tmp_sb\" \"\$WG_URI\" >/dev/null 2>\"\$tmp_wg.err\"; then "
+                     . "  err_msg=\$(head -n1 \"\$tmp_wg.err\" 2>/dev/null || true); rm -f \"\$tmp_wg.err\"; "
+                     . "  echo \"ERR:\${err_msg:-无法生成端口 + WireGuard 链式配置}\"; exit 2; "
+                     . "fi; rm -f \"\$tmp_wg.err\"; "
+                     . "docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <\"\$tmp_sb\" >/dev/null 2>&1 || { echo 'ERR:链式 WireGuard 配置未通过 sing-box 校验'; exit 2; }; "
+                     . "start_singbox_bridge \"\$tmp_sb\" || { echo 'ERR:无法启动测试容器（请确认 Docker Desktop 已运行）'; exit 2; }; "
+                     . "TEST_PROXY=\"127.0.0.1:\$BRIDGE_PORT\"; SUMMARY=\"\$RENDERED_NODE_SUMMARY\"; ";
+        }
     }
-    $script .= "code=\$(curl -s -o /dev/null -m 9 -w '%{http_code}' --socks5-hostname \"\$TEST_PROXY\" https://www.gstatic.com/generate_204 2>/dev/null || true); "
-             . "[ \"\$code\" = 204 ] || { echo 'ERR:隧道连接超时或端口未连通（generate_204 未返回 204）'; exit 3; }; "
+    my $timeout_sec = length($wgraw) ? 12 : 9;
+    my $timeout_msg = length($wgraw)
+        ? ($mode eq 'port'
+            ? 'WireGuard 三层隧道握手超时（当前本机代理端口未转发 UDP；部分软件如 Karing 的端口不支持 SOCKS5 UDP，若真机已开 TUN 模式可关闭叠加开关、改在上方「独立节点」里直接生成 WARP，或前置改用 vless/hy2 独立节点）'
+            : 'WireGuard 三层隧道握手超时（请确认前置节点支持 UDP 转发，且海外 WireGuard 地址与密钥正确）')
+        : '隧道连接超时或端口未连通（generate_204 未返回 204）';
+    $script .= "code=\$(curl -s -o /dev/null -m $timeout_sec -w '%{http_code}' --socks5-hostname \"\$TEST_PROXY\" https://www.gstatic.com/generate_204 2>/dev/null || true); "
+             . "[ \"\$code\" = 204 ] || { echo 'ERR:$timeout_msg'; exit 3; }; "
              . "instance_proxy_addr() { printf '%s' \"\$TEST_PROXY\"; }; "
              . "dc() { return 1; }; "
              . "probe_proxy_geoip || { echo 'ERR:已连通但未能读取出口 GeoIP'; exit 3; }; "
@@ -867,13 +1282,29 @@ sub handle_create {
     my $name = generate_unique_slug($req_slug);
     return { ok => JSON::PP::false, error => need_docker_msg() } unless length $name;
 
-    my $note = $body->{note} // '';
-    my $mode = $body->{mode} // 'node';
-    my $port = $body->{port} // '7890';
-    my $nurl = $body->{node_url} // '';
-    my $subn = $body->{sub_node} // '';
-    my $hr   = $body->{hostrun} ? '1' : '0';
+    my $note  = $body->{note} // '';
+    my $mode  = $body->{mode} // 'node';
+    my $port  = $body->{port} // '7890';
+    my $nurl  = $body->{node_url} // '';
+    my $subn  = $body->{sub_node} // '';
+    my $wgraw = $body->{wg_url} // '';
+    my $hr    = $body->{hostrun} ? '1' : '0';
     $note =~ s/[\r\n]+/ /g;
+    $wgraw =~ s/^\s+|\s+$//g;
+
+    my $has_custom_dirs = (grep { exists $body->{$_} } @SHARED_DIRS) ? 1 : 0;
+    my %create_dirs;
+    if ($has_custom_dirs) {
+        for my $field (@SHARED_DIRS) {
+            my $val = $body->{$field} // '';
+            $val =~ s/^\s+|\s+$//g;
+            $val =~ s{/+\z}{} if length($val) > 1;
+            ensure_default_dir_if_needed($val);
+            my $err = settings_dir_error($val);
+            return { ok => JSON::PP::false, error => "映射文件夹无效：$err", errors => { $field => $err } } if $err;
+            $create_dirs{uc($field)} = $val;
+        }
+    }
 
     my $prep = "set -e; cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; "
              . "base_sb='proxy/sing-box.json'; [ -f \"\$base_sb\" ] || base_sb='proxy/sing-box.json.example'; "
@@ -891,8 +1322,25 @@ sub handle_create {
              . "set_env HOSTRUN_ENABLED '$hr'; "
              . "set_env BOX_COUNTRY auto; set_env BOX_CITY ''; set_env BOX_TZ auto; set_env BOX_LANG auto; set_env BOX_LOCKED_IP ''; ";
 
+    if ($has_custom_dirs) {
+        for my $k (sort keys %create_dirs) {
+            $prep .= "set_env $k " . shell_quote($create_dirs{$k}) . "; ";
+        }
+        $prep .= "set_env BOX_DIRS_SET 1; ";
+    }
+
+    if (length $wgraw) {
+        $prep .= "wg_norm=\$(normalize_wg_to_uri " . shell_quote($wgraw) . ") || { echo 'WireGuard 配置格式无效'; exit 2; }; "
+               . "set_env PROXY_WG_URL \"\$wg_norm\"; ";
+    } else {
+        $prep .= "set_env PROXY_WG_URL ''; ";
+    }
     if ($mode eq 'node') {
-        $prep .= "set_env PROXY_MODE node; set_env PROXY_NODE_URL " . shell_quote($nurl) . "; "
+        $prep .= "n_in=" . shell_quote($nurl) . "; "
+               . "if printf '%s\\n' \"\$n_in\" | grep -qi '\\[Interface\\]'; then "
+               . "  n_in=\$(normalize_wg_to_uri \"\$n_in\") || { echo 'WireGuard 节点配置格式无效'; exit 2; }; "
+               . "fi; "
+               . "set_env PROXY_MODE node; set_env PROXY_NODE_URL \"\$n_in\"; "
                . "set_env PROXY_SUB_NODE " . shell_quote($subn) . "; set_env PROXY_URL ''; ";
     } else {
         $prep .= "set_env PROXY_MODE port; set_env PROXY_PORT " . shell_quote($port) . "; "
@@ -910,8 +1358,7 @@ sub handle_create {
     my $task_cmd = "set -e; cd " . shell_quote($ROOT) . "; "
                  . "export AUTO_DEPLOY=1 NO_BROWSER=0 GC_PANEL=1; "
                  . ". mac/lib-instance.sh; ensure_docker; start_instance " . shell_quote($name);
-    my $tid = start_async_task($task_cmd);
-    return { ok => JSON::PP::true, name => $name, display_name => $raw_title, task_id => $tid };
+    return { %{task_response($task_cmd)}, name => $name, display_name => $raw_title };
 }
 
 sub handle_adopt_volume {
@@ -978,12 +1425,14 @@ sub handle_update_outlet {
     my $wdir = f_exists("$t->{workdir}/mac/lib-instance.sh") ? $t->{workdir} : $ROOT;
     my $inst = $t->{inst_arg};
     my $disp = $body->{display_name};
-    my $note = $body->{note} // '';
-    my $mode = $body->{mode} // 'node';
-    my $port = $body->{port} // '7890';
-    my $nurl = $body->{node_url} // '';
-    my $subn = $body->{sub_node} // '';
+    my $note  = $body->{note} // '';
+    my $mode  = $body->{mode} // 'node';
+    my $port  = $body->{port} // '7890';
+    my $nurl  = $body->{node_url} // '';
+    my $subn  = $body->{sub_node} // '';
+    my $wgraw = $body->{wg_url} // '';
     $note =~ s/[\r\n]+/ /g;
+    $wgraw =~ s/^\s+|\s+$//g;
 
     my $upd = "set -e; cd " . shell_quote($wdir) . "; . mac/lib-instance.sh; "
             . "if [ " . shell_quote($inst) . " = default ] && [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; chmod 600 .env; fi; "
@@ -995,8 +1444,18 @@ sub handle_update_outlet {
         $disp =~ s/[\r\n]+/ /g;
         $upd .= "set_env BOX_DISPLAY_NAME " . shell_quote($disp) . "; ";
     }
+    if (length $wgraw) {
+        $upd .= "wg_norm=\$(normalize_wg_to_uri " . shell_quote($wgraw) . ") || { echo 'WireGuard 配置格式无效'; exit 2; }; "
+              . "set_env PROXY_WG_URL \"\$wg_norm\"; ";
+    } else {
+        $upd .= "set_env PROXY_WG_URL ''; ";
+    }
     if ($mode eq 'node') {
-        $upd .= "set_env PROXY_MODE node; set_env PROXY_NODE_URL " . shell_quote($nurl) . "; set_env PROXY_SUB_NODE " . shell_quote($subn) . "; set_env PROXY_URL ''; ";
+        $upd .= "n_in=" . shell_quote($nurl) . "; "
+              . "if printf '%s\\n' \"\$n_in\" | grep -qi '\\[Interface\\]'; then "
+              . "  n_in=\$(normalize_wg_to_uri \"\$n_in\") || { echo 'WireGuard 节点配置格式无效'; exit 2; }; "
+              . "fi; "
+              . "set_env PROXY_MODE node; set_env PROXY_NODE_URL \"\$n_in\"; set_env PROXY_SUB_NODE " . shell_quote($subn) . "; set_env PROXY_URL ''; ";
     } else {
         $upd .= "set_env PROXY_MODE port; set_env PROXY_PORT " . shell_quote($port) . "; set_env PROXY_NODE_URL ''; set_env PROXY_SUB_NODE ''; ";
     }
@@ -1023,6 +1482,19 @@ sub port_answers {
 }
 sub handle_action {
     my ($body) = @_;
+    if (($body->{action} // '') eq 'rebuild') {
+        # 只接受本目录真实存在的配置，不回退到其他安装或猜测环境路径。
+        my $name = $body->{instance} // '';
+        my $target = $ENV_REGISTRY{$name} || {};
+        return { ok => JSON::PP::false, error => '请在对应的安装目录重建环境' }
+            if $name =~ /^ext:/ || $target->{is_ext}
+            || ($target->{compose_dir} && (abs_path(fs_bytes($target->{compose_dir})) // '') ne $ROOT_RAW);
+        my $path = $name eq 'default' ? '.env' : "instances/$name/.env";
+        return { ok => JSON::PP::false, error => '找不到这个环境' }
+            unless $name =~ /\A[A-Za-z0-9_][A-Za-z0-9_-]*\z/ && -f $path && (abs_path($path) // '') eq "$ROOT_RAW/$path";
+        return task_response('GC_PANEL=1 AUTO_DEPLOY=1 /bin/bash mac/rebuild.command ' . shell_quote($name)
+                             . ' && rm -f .launcher-image-stale');
+    }
     my $t    = resolve_target_env($body->{instance} // 'default');
     my $wdir = f_exists("$t->{workdir}/mac/lib-instance.sh") ? $t->{workdir} : $ROOT;
     my $inst = $t->{inst_arg};
@@ -1048,8 +1520,7 @@ sub handle_action {
                      . "start_instance " . shell_quote($inst) . "; "
                      . "if [ -n \"\$GC_PORT\" ]; then cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; open_desktop \"\$GC_PORT\"; "
                      . "show_desktop_app " . shell_quote($t->{id}) . " " . shell_quote($t->{display_name} // $inst) . "; fi";
-        my $tid = start_async_task($task_cmd);
-        return { ok => JSON::PP::true, task_id => $tid };
+        return task_response($task_cmd);
     }
 
     if ($act eq 'stop') {
@@ -1182,11 +1653,94 @@ sub handle_task_status {
     my $code_file = "$TASK_DIR/$tid.exit";
     return { ok => JSON::PP::false, error => '任务不存在' } unless f_exists($log_file);
     my $log = read_file_utf8($log_file);
+    my $running = task_running($tid);
     if (f_exists($code_file)) {
         my $ec = int(read_file_utf8($code_file) || 0);
         return { ok => JSON::PP::true, running => JSON::PP::false, exit_code => $ec, log => $log };
     }
+    return { ok => JSON::PP::true, running => JSON::PP::false, exit_code => 1, log => "$log\n任务意外中断" } unless $running;
     return { ok => JSON::PP::true, running => JSON::PP::true, exit_code => 0, log => $log };
+}
+
+my $update_base = dec_utf8($ENV{GC_UPDATE_BASE} || 'https://github.com/jidouqie/goldcage');
+$update_base =~ s{/+\z}{};
+my $version_re = qr/\Av?([0-9]+\.[0-9]+\.[0-9]+)\z/;
+
+sub newer_version {
+    my ($latest, $current) = @_;
+    return 0 unless defined $latest;
+    my @old = split /\./, $current;
+    for my $part (split /\./, $latest) {
+        my $other = shift @old;
+        return $part > $other if $part != $other;
+    }
+    return 0;
+}
+
+sub update_blocked {
+    return '项目文件夹不可写，请检查权限和磁盘空间'
+        if !-w '.' || -l '.update' || (!-d '.update' && !mkdir('.update', 0700)) || !-w '.update';
+    return '' unless -e '.git';
+    # 只看已跟踪的文件，不刷新索引，也不访问远程仓库。
+    my ($rc, $out) = run_bash_capture('git --no-optional-locks -c core.fsmonitor=false status --porcelain --untracked-files=no');
+    return '没有找到 git，无法自动更新' if $rc == 127 || ($rc && system('git --version >/dev/null 2>&1'));
+    return '无法检查 Git 工作区，请手动更新' if $rc;
+    return $out ? '这个文件夹有本地改动，请先处理改动，再用 git pull 更新' : '';
+}
+
+sub start_check {
+    my ($needed) = @_;
+    my $file = '.update/check.lock';
+    # 进程退出自动解锁。超过一分钟仍未退出的检查作废，旧进程不能再发布结果。
+    return 0 if -l $file;
+    open(my $lock, '>>', $file) or return 0;
+    unless (flock($lock, LOCK_EX | LOCK_NB)) {
+        return 1 if time() - (stat($lock))[9] < 60;
+        unlink($file) or return 0;
+        return start_check($needed);
+    }
+    return 0 unless $needed;
+    utime(undef, undef, $file);
+    my $inode = (stat($lock))[1];
+    return detach('/dev/null', sub { system('/bin/bash', 'mac/self-update.sh', 'check', $inode) });
+}
+
+sub update_info {
+    my ($poll, $force) = @_;
+    my $current = read_file_utf8('VERSION');
+    chomp $current;
+    $current = $current =~ $version_re ? $1 : '0.0.0';
+    my $blocked = update_blocked();
+    my $cache = '.update/check.json';
+    my $result = eval { decode_json(fs_bytes(read_file_utf8($cache))) };
+    $result = {} unless ref($result) eq 'HASH' && ($result->{base} // '') eq $update_base;
+    my $latest = ($result->{latest} // '') =~ $version_re ? $1 : undef;
+    my $checking = $poll && !-l '.update' && -d '.update'
+        && start_check($force || !%$result || time() - ((stat($cache))[9] // 0) > 6 * 3600);
+    my $error = $result->{error} // '';
+    if ($poll && !-l '.update' && -f '.update/restart-error') {
+        $error = read_file_utf8('.update/restart-error');
+        unlink('.update/restart-error');
+    }
+    return {
+        ok => JSON::PP::true, checking => $checking ? JSON::PP::true : JSON::PP::false,
+        current => $current, latest => $latest, blocked => $blocked, error => $error,
+        available => newer_version($latest, $current) ? JSON::PP::true : JSON::PP::false,
+        release_url => $latest ? "$update_base/releases/tag/v$latest" : '',
+        image_stale => -e '.launcher-image-stale' ? JSON::PP::true : JSON::PP::false,
+    };
+}
+
+sub handle_update {
+    my ($body) = @_;
+    my ($version) = ref($body) eq 'HASH' ? ($body->{version} // '') =~ $version_re : ();
+    return { ok => JSON::PP::false, error => '版本号无效' } unless defined $version;
+    return { ok => JSON::PP::false, error => '请等当前任务完成后再更新' } if busy('');
+    my $info = update_info(0);
+    return { ok => JSON::PP::false, error => $info->{blocked} } if $info->{blocked};
+    return { ok => JSON::PP::false, error => '请重新检查最新版本' }
+        unless $info->{available} && $version eq $info->{latest};
+    return task_response("/bin/bash mac/self-update.sh apply $version", 'update');
 }
 
 sub send_http {
@@ -1207,7 +1761,7 @@ sub send_json {
     send_http($client, $code, 'application/json; charset=utf-8', $b);
 }
 
-while (my $client = $server->accept()) {
+while ($client = $server->accept()) {
     eval {
         $client->autoflush(1);
         my $req_line = <$client>;
@@ -1257,6 +1811,10 @@ while (my $client = $server->accept()) {
             return;
         }
 
+        if ($method eq 'GET' && $path eq '/api/update-check') {
+            send_json($client, '200 OK', update_info(1, $qs =~ /(?:^|&)force=1(?:&|$)/ ? 1 : 0));
+            return;
+        }
         if ($method eq 'GET' && $path eq '/api/state') {
             send_json($client, '200 OK', build_state());
             return;
@@ -1271,8 +1829,34 @@ while (my $client = $server->accept()) {
             if (length $body_raw) {
                 $jbody = eval { decode_json($body_raw) } // {};
             }
+            if ($path eq '/api/update') { send_json($client, '200 OK', handle_update($jbody)); return; }
+            if (($path eq '/api/create' || $path eq '/api/restart-launcher'
+                 || ($path eq '/api/action' && ($jbody->{action} // '') =~ /\A(?:start|restart|rebuild)\z/))
+                && busy('update_')) {
+                send_json($client, '200 OK', { ok => JSON::PP::false, error => '正在更新，请稍后再试' });
+                return;
+            }
+            if ($path eq '/api/restart-launcher') {
+                my $old = $$;
+                # 用更新前的脚本守护重启，新版本自身损坏时也能恢复。
+                my $helper = -f '.update/backup/pending' ? '.update/restart.sh' : 'mac/self-update.sh';
+                my $ok = !-l '.update' && -f $helper && detach('/dev/null', sub {
+                    exec '/bin/bash', $helper, 'restart', $old, $PORT;
+                });
+                send_json($client, '200 OK', $ok ? { ok => JSON::PP::true }
+                          : { ok => JSON::PP::false, error => '无法重启启动器' });
+                return;
+            }
             if ($path eq '/api/rename')        { send_json($client, '200 OK', handle_rename($jbody)); return; }
             if ($path eq '/api/settings')      { send_json($client, '200 OK', handle_settings($jbody)); return; }
+            if ($path eq '/api/pick-folder') {
+                # 选择窗口可能开很久，交给子进程等结果并回复，主进程继续处理其他请求
+                my $ok = respond_in_background(sub { send_json($client, '200 OK', handle_pick_folder($jbody)) });
+                send_json($client, '200 OK', { ok => JSON::PP::false, error => '未能打开系统文件夹选择窗口，也可直接粘贴文件夹路径' }) unless $ok;
+                return;
+            }
+            if ($path eq '/api/open-dir')      { send_json($client, '200 OK', handle_open_dir($jbody)); return; }
+            if ($path eq '/api/generate-warp') { send_json($client, '200 OK', handle_generate_warp($jbody)); return; }
             if ($path eq '/api/parse-sub')     { send_json($client, '200 OK', handle_parse_sub($jbody)); return; }
             if ($path eq '/api/precheck')      { send_json($client, '200 OK', handle_precheck($jbody)); return; }
             if ($path eq '/api/start-docker')  { send_json($client, '200 OK', handle_start_docker()); return; }
