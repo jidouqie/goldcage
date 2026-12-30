@@ -141,6 +141,15 @@ svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; s
 #headline { font-size: 28px; line-height: 1.25; letter-spacing: -.01em; }
 .hero .art { width: 240px; align-self: stretch; background-size: 214px; background-position: 50% 6px; }
 #system { margin-top: 8px; }
+.version-line { margin-top: 8px; flex-wrap: wrap; gap: 4px 12px; font-variant-numeric: tabular-nums; }
+.version-values { flex-wrap: wrap; gap: 0 4px; }
+.version-values > span { white-space: nowrap; }
+.version-number { display: inline-block; min-width: 4em; text-align: center; color: var(--text); }
+.version-actions { gap: 12px; }
+.version-actions button { min-height: 30px; font-size: inherit; }
+.version-actions .primary { padding: 0 14px; }
+.version-actions .plain { min-width: 84px; gap: 4px; }
+.version-result { min-width: 54px; text-align: center; }
 main { padding-block: 28px calc(40px + var(--task-space)); }
 .notice { padding: 16px 24px; margin-bottom: 16px; font-size: 13px; gap: 12px; }
 .notice button { flex: none; }
@@ -358,6 +367,8 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 12
   .details > div { display: block; }
 }
 @media (max-width: 680px) {
+  .top .wrap { gap: 8px; }
+  .top h1 { white-space: nowrap; }
   .tools .primary { padding: 0 12px; }
   .tools .github, .wide-only { display: none; }
   .tools [data-act=about] { padding: 0 10px; gap: 0; }  /* 窄屏放不下，页脚和「关于我们」里仍有 GitHub 链接 */
@@ -365,11 +376,12 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 12
   .promo img { width: 64px; height: 48px; }
   .notice { padding: 12px 16px; }
   .notice.slim { padding: 10px 16px; }
-  .hero { min-height: 136px; padding: 0 0 0 20px; gap: 0; margin-bottom: 20px; }
-  .hero-copy { padding-block: 16px; }
-  #headline { font-size: 20px; }
-  #system { font-size: 12px; }
-  .hero .art { width: 136px; background-size: 144px; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) 136px; min-height: 136px; padding: 0 0 0 20px; gap: 0; margin-bottom: 20px; }
+  .hero-copy { display: contents; }
+  #headline { align-self: end; font-size: 20px; }
+  #system { align-self: start; font-size: 12px; }
+  .hero .art { grid-area: 1 / 2 / 3 / 3; width: 136px; min-height: 112px; background-size: 144px; }
+  .version-line { grid-column: 1 / -1; margin: 0 16px 16px 0; }
   .guard { flex-direction: column; align-items: stretch; }
   .guard .art { align-self: center; }
   main { padding-top: 20px; }
@@ -423,7 +435,7 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 12
 <header class="top">
   <div class="wrap row">
     <span class="art mark" aria-hidden="true"></span>
-    <h1>GoldCage 启动器</h1>
+    <h1 aria-label="GoldCage 启动器">GoldCage<span class="wide-only"> 启动器</span></h1>
     <div class="row tools">
       <a class="square github" href="https://github.com/jidouqie/goldcage" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 上查看 GoldCage 项目" title="GitHub 项目主页">
         <svg aria-hidden="true"><use href="#i-github"/></svg>
@@ -443,6 +455,22 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 12
     <div class="hero-copy">
       <h2 id="headline">欢迎回来</h2>
       <p id="system" class="muted">正在读取本机状态…</p>
+      <div id="versionLine" class="row version-line small muted" aria-live="polite" aria-atomic="true">
+        <div class="row version-values">
+          <span>当前版本 <span id="currentVersion" class="version-number">读取中…</span></span>
+          <span id="onlineVersion">· 线上版本 <span id="latestVersion" class="version-number">读取中…</span></span>
+        </div>
+        <div class="row version-actions" id="versionActions">
+          <div class="version-result">
+            <button type="button" class="primary" id="versionUpdateBtn" data-act="update" data-id="home" hidden>更新</button>
+            <span class="good" id="versionLatest" hidden>已是最新</span>
+          </div>
+          <button type="button" class="plain" id="checkUpdateBtn" data-act="check-update" disabled>
+            <svg aria-hidden="true"><use href="#i-refresh"/></svg><span>正在检查…</span>
+          </button>
+        </div>
+        <span id="versionBlocked" class="warn" hidden></span>
+      </div>
     </div>
     <div class="art" role="img" aria-label="Claude 大小姐抱着金丝笼向你挥手"></div>
   </section>
@@ -557,24 +585,17 @@ function adCard(ad = AD) {
   </section>`;
 }
 
-function syncAboutVersion() {
-  const ver = $("aboutVersion");
-  if (!ver) return;
-  ver.textContent = updateInfo?.current ? `版本 ${updateInfo.current}`
-    : !updateSupported ? "版本未知" : "版本读取中…";
-}
-
 function aboutDialog(trigger) {
-  const dialog = modal(trigger, {
+  modal(trigger, {
     title: "关于我们",
     cancel: "关闭",
     body: `
       <section class="surface promo about-version" aria-label="版本信息">
         <div>
           <h2 id="aboutVersion"></h2>
-          <p id="aboutUpdateStatus" class="muted" role="status" hidden></p>
+          <p id="aboutUpdateStatus" class="muted" role="status"></p>
         </div>
-        <button type="button" class="waitable" id="aboutCheckUpdate">检查更新</button>
+        <button type="button" class="waitable" id="aboutCheckUpdate" data-act="check-update">检查更新</button>
       </section>
       <p>我是吉豆茄，程序员出身，2018 年开始做一人公司，平时在抖音和 B 站讲一人公司和 AI。</p>
       <p>GoldCage 金丝笼是我做的免费、源码公开的 Claude 隔离桌面方案。</p>
@@ -594,46 +615,7 @@ function aboutDialog(trigger) {
       </section>
       <div class="about-ad">${adCard()}</div>`
   });
-  syncAboutVersion();
-  const checkBtn = $("aboutCheckUpdate");
-  const statusEl = $("aboutUpdateStatus");
-  checkBtn.disabled = restarting;
-  checkBtn.onclick = async () => {
-    if (checkBtn.disabled || restarting) return;
-    checkBtn.disabled = true;
-    checkBtn.textContent = "正在检查…";
-    checkBtn.setAttribute("aria-busy", "true");
-    statusEl.className = "muted";
-    statusEl.textContent = "正在检查更新…";
-    statusEl.hidden = false;
-    try {
-      const data = await checkUpdate({ force: true });
-      if (!dialog.open || !data) return;
-      if (data.error) {
-        statusEl.className = "danger";
-        statusEl.textContent = data.error;
-      } else if (data.checking) {
-        statusEl.className = "danger";
-        statusEl.textContent = "检查更新超时，请稍后重试";
-      } else if (data.available) {
-        statusEl.className = "accent";
-        statusEl.textContent = data.latest ? `有新版本 ${data.latest}` : "有新版本";
-      } else {
-        statusEl.className = "good";
-        statusEl.textContent = "已是最新版本";
-      }
-    } catch (err) {
-      if (!dialog.open || reloading || restarting) return;
-      statusEl.className = "danger";
-      statusEl.textContent = err.status === 404 ? "当前启动器不支持在线检查更新" : cleanLog(err.message);
-    } finally {
-      if (dialog.open) {
-        checkBtn.disabled = restarting;
-        checkBtn.textContent = "检查更新";
-        checkBtn.removeAttribute("aria-busy");
-      }
-    }
-  };
+  renderUpdateNotices();
 }
 
 const keyOf = item => item.id || item.name;
@@ -2520,6 +2502,7 @@ const UPDATE_TARGET_KEY = "goldcage_update_target";
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 let updateInfo = null;
 let updateSupported = true;
+let submittingUpdate = false;
 let updateCheckSeq = 0;
 let updatePollTimer = null;
 let updatePeriodicTimer = null;
@@ -2578,23 +2561,66 @@ function localInstances() {
   return (state?.instances || []).filter(item => !item.is_external);
 }
 
+// 状态轮询也会重绘这里，避免读屏软件反复播报相同的内容。
+function setUpdateText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function updateOffer() {
+  const available = Boolean(updateSupported && updateInfo?.available && updateInfo.latest);
+  const blocked = updateSupported ? String(updateInfo?.blocked || "").trim() : "";
+  return { available, blocked, target: available && !blocked ? updateInfo.latest : null };
+}
+
 function renderUpdateNotices() {
   const notice = $("updateNotice");
   const info = updateInfo;
   const updating = [...tasks.values()].some(task => task.kind === "update" && !task.done);
-  const showUpdate = Boolean(info?.available && info.latest && !isUpdateSnoozed(info.latest));
+  const busy = submittingUpdate || updating || restarting;
+  const checking = Boolean(info?.checking);
+  const { available, blocked, target } = updateOffer();
+  const unknown = checking ? "读取中…" : "未知";
+  const current = info?.current || unknown;
+  const latest = info?.latest || unknown;
+
+  $("versionLine").hidden = !updateSupported && !info?.current;
+  $("onlineVersion").hidden = $("versionActions").hidden = !updateSupported;
+  setUpdateText($("currentVersion"), current);
+  setUpdateText($("latestVersion"), latest);
+  $("versionBlocked").hidden = !blocked;
+  setUpdateText($("versionBlocked"), blocked);
+  $("versionLatest").hidden = !info?.latest || checking || available || Boolean(info?.error);
+  for (const button of [$("versionUpdateBtn"), $("updateBtn")]) {
+    button.hidden = !target;
+    button.disabled = busy;
+    if (target) button.setAttribute("aria-label", `更新到 ${target}`);
+  }
+  for (const button of document.querySelectorAll('[data-act="check-update"]')) {
+    button.disabled = busy || checking || !updateSupported;
+    button.setAttribute("aria-busy", String(checking));
+    setUpdateText(button.querySelector("span") || button, checking ? "正在检查…" : "检查更新");
+  }
+
+  const about = $("aboutVersion");
+  if (about) {
+    setUpdateText(about, `版本 ${current}`);
+    const status = $("aboutUpdateStatus");
+    const error = !updateSupported ? "当前启动器不支持在线检查更新" : info?.error;
+    status.className = checking ? "muted" : error ? "danger" : blocked ? "warn" : available ? "accent" : "good";
+    setUpdateText(status, checking ? "正在检查更新…" : error || blocked ||
+      (available ? `有新版本 ${latest}` : info?.latest ? "已是最新版本" : "未发现新版本"));
+  }
+
+  const showUpdate = available && !isUpdateSnoozed(info.latest);
   if (showUpdate) {
-    $("updateText").textContent = `有新版本 ${info.latest}，当前 ${info.current || "0.0.0"}`;
+    setUpdateText($("updateText"), `有新版本 ${latest}，当前 ${current}`);
     const validUrl = typeof info.release_url === "string" && info.release_url.startsWith("https://");
     $("updateLink").hidden = !validUrl;
     if (validUrl) $("updateLink").href = info.release_url;
     else $("updateLink").removeAttribute("href");
-    const blocked = String(info.blocked || "").trim();
     $("updateBlocked").hidden = !blocked;
-    $("updateBlocked").textContent = blocked;
-    $("updateBtn").hidden = Boolean(blocked);
-    $("updateBtn").disabled = updating || restarting;
-    $("snoozeBtn").disabled = updating || restarting;
+    setUpdateText($("updateBlocked"), blocked);
+    $("snoozeBtn").disabled = busy;
   }
   notice.hidden = !showUpdate;
 
@@ -2603,7 +2629,7 @@ function renderUpdateNotices() {
   if (showImage) {
     const rebuilding = [...tasks.values()].some(task => task.kind === "rebuild" && !task.done);
     $("rebuildBtn").hidden = !localInstances().length;
-    $("rebuildBtn").disabled = rebuilding || updating || restarting;
+    $("rebuildBtn").disabled = rebuilding || busy;
   }
   imageNotice.hidden = !showImage;
 }
@@ -2642,14 +2668,16 @@ function handlePostUpdateReload(data, err) {
   } else {
     toast(data?.error || (err ? cleanLog(err.message) : `未能更新到 ${expected}`), true);
   }
+  return true;
 }
 
 async function checkUpdate({ force = false } = {}) {
-  if (reloading || restarting) return null;
-  if (!force && !updateSupported) return null;
+  if (reloading || restarting || !updateSupported) return null;
   const seq = ++updateCheckSeq;
   stopUpdatePoll();
   scheduleUpdatePeriodic();
+  updateInfo = { ...updateInfo, checking: true };
+  renderUpdateNotices();
   const startedAt = Date.now();
   let polls = 0;
   let first = true;
@@ -2661,22 +2689,30 @@ async function checkUpdate({ force = false } = {}) {
     } catch (err) {
       if (seq !== updateCheckSeq || reloading || restarting) return null;
       if (err.status === 404) updateSupported = false;
-      clearTimeout(updatePeriodicTimer);
-      if (updateSupported) scheduleUpdatePeriodic();
-      handlePostUpdateReload(null, err);
-      if (force) throw err;
+      scheduleUpdatePeriodic();
+      updateInfo = { ...updateInfo, checking: false, error: cleanLog(err.message) };
+      renderUpdateNotices();
+      if (!handlePostUpdateReload(null, err) && force) toast(updateInfo.error, true);
       return null;
     }
     if (seq !== updateCheckSeq || reloading || restarting) return null;
     first = false;
-    updateSupported = true;
-    updateInfo = data;
+    if (data.checking && (polls >= 20 || Date.now() - startedAt > 38000)) {
+      data = { ...data, checking: false, error: data.error || "检查更新超时，请稍后重试" };
+    }
+    // 检查过程中或检查失败时，服务可能只返回当前版本。
+    updateInfo = {
+      ...data,
+      current: data.current || updateInfo.current,
+      latest: data.latest || ((data.checking || data.error) ? updateInfo.latest : null)
+    };
     renderUpdateNotices();
-    syncAboutVersion();
-    handlePostUpdateReload(data, null);
-
-    if (!data.checking) return data;
-    if (polls >= 20 || Date.now() - startedAt > 38000) return data;
+    const notified = handlePostUpdateReload(data, null);
+    if (!data.checking) {
+      if (!notified && force && data.error) toast(data.error, true);
+      else if (!notified && force && !data.error && !data.available) toast(data.latest ? "已是最新版本" : "未发现新版本");
+      return updateInfo;
+    }
     polls++;
     await new Promise(resolve => {
       cancelUpdateSleep = resolve;
@@ -2705,10 +2741,11 @@ async function readPingPid() {
 }
 
 async function restartLauncher(task, version) {
-  const oldPid = await readPingPid();
   restarting = true;
   clearTimeout(pollTimer);
+  updateCheckSeq++;
   stopUpdatePoll();
+  updateInfo.checking = false;
   clearTimeout(updatePeriodicTimer);
   $("offline").hidden = true;
   task.done = false;
@@ -2720,6 +2757,7 @@ async function restartLauncher(task, version) {
   renderUpdateNotices();
   savePendingUpdateTarget(version);
 
+  const oldPid = await readPingPid();
   try {
     await api("/api/restart-launcher", {});
   } catch (err) {
@@ -2754,22 +2792,29 @@ async function restartLauncher(task, version) {
 }
 
 function updateDialog(trigger) {
-  const version = updateInfo?.latest;
-  if (!version || updateInfo?.blocked || restarting) return;
+  const version = updateOffer().target;
+  if (!version || restarting) return;
   const dialog = modal(trigger, {
     title: "更新 GoldCage",
     body: "<p>会替换 GoldCage 的程序文件并重启启动器；环境配置、登录状态和正在运行的桌面不受影响。</p>",
     ok: "更新",
     async submit(dialog) {
       await commit(dialog, "正在更新…", async () => {
-        const result = await api("/api/update", { version });
-        dialog.dismiss();
-        if (result.task_id) {
-          watchTask(result.task_id, "", `更新到 ${version}`, {
-            kind: "update",
-            runningStatus: "正在更新…",
-            onSuccess: task => restartLauncher(task, version)
-          });
+        if (version !== updateOffer().target) throw new Error(updateInfo?.blocked || "版本信息已变化，请重新检查更新");
+        submittingUpdate = true;
+        renderUpdateNotices();
+        try {
+          const result = await api("/api/update", { version });
+          dialog.dismiss();
+          if (result.task_id) {
+            watchTask(result.task_id, "", `更新到 ${version}`, {
+              kind: "update",
+              runningStatus: "正在更新…",
+              onSuccess: task => restartLauncher(task, version)
+            });
+          }
+        } finally {
+          submittingUpdate = false;
           renderUpdateNotices();
         }
       });
@@ -2852,6 +2897,7 @@ async function dispatch(button) {
   if (act === "start-docker") return startDocker(button);
   if (act === "install-wsl") return installWsl(button);
   if (act === "about") return aboutDialog(button);
+  if (act === "check-update") return checkUpdate({ force: true });
   if (act === "update") return updateDialog(button);
   if (act === "snooze-update") return snoozeUpdate();
   if (act === "rebuild-image") return rebuildDialog(button);
