@@ -754,7 +754,7 @@ if ($Mode -eq 'port') {
 } else {
     $script:LastWgErr = ''
     $txt = if ($SubFile) { [IO.File]::ReadAllText($SubFile, [Text.Encoding]::UTF8) } else { $Uri }
-    $nodes = Parse-SubscriptionText $txt
+    $nodes = @(Parse-SubscriptionText $txt)
     if ($nodes.Count -eq 0) {
         if ($script:LastWgErr) { throw $script:LastWgErr }
         throw "未能从输入链接或订阅中解析出任何有效节点（支持 vless / hy2 / hysteria2 / trojan / vmess / ss / tuic / wireguard / socks5 / WireGuard .conf / Base64 订阅 / Clash YAML / sing-box JSON）"

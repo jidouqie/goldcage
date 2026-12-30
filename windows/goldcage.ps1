@@ -20,6 +20,7 @@ param(
     [string]$SubNode = '',
     [string]$Wg = '',
     [switch]$PureIsolation,
+    [Parameter(DontShow=$true)][ValidateRange(1,65535)][int]$WindowPort,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$PassArgs = @()
 )
 
@@ -29,7 +30,7 @@ $ErrorActionPreference = 'Continue'
 # 会把容器数据写进它的目录，所以 compose.yaml 用到的变量只认 .env。
 $ShellDataDir = $env:DATA_DIR
 foreach ($k in ('BOX_CITY BOX_COUNTRY BOX_FPS BOX_FULLCOLOR BOX_HOSTNAME BOX_LANG BOX_LOCKED_IP BOX_SCALE BOX_TZ BOX_VIDEO_CRF CODE_DIR DATA_DIR DATA_VOLUME DESKTOP_DIR DESKTOP_IMAGE DESKTOP_PORT DOWNLOADS_DIR LICENSE_KEY MEM_LIMIT PROXY_URL SELKIES_USE_CSS_SCALING SINGBOX_CONFIG SKILLS_DIR UI_TITLE' -split ' ')) {
-    Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue
+    if (-not $WindowPort) { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
 }
 $CallerPwd = (Get-Location).Path
 $Root = Split-Path -Parent $PSScriptRoot
@@ -842,12 +843,15 @@ function Add-KeyLine([string]$Path, [string]$KeyLine) {
     return $true
 }
 
-function Remove-KeyLine([string]$Path, [string]$Blob) {
+function Remove-KeyLine {
+    param([string]$Path, [string]$Blob)
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     $lines = @([IO.File]::ReadAllLines($Path, $utf8NoBom))
     # 只删带 hostrun: 标记的行，不碰用户自己的公钥
-    $keep = @($lines | Where-Object { -not ($_.Contains('hostrun:') -and (($_ -split '\s+') -ccontains $Blob)) })
+    $keep = @($lines | Where-Object {
+        -not ($_.Contains('hostrun:') -and $_ -cmatch '^\s*(?:(?:[^\s"]|"(?:\\.|[^"\\])*")+\s+)?ssh-\S+\s+(\S+)' -and $Matches[1] -ceq $Blob)
+    })
     if ($keep.Count -eq $lines.Count) { return }
     $text = if ($keep.Count) { ($keep -join "`n") + "`n" } else { '' }
     [IO.File]::WriteAllText($Path, $text, $utf8NoBom)
@@ -856,8 +860,9 @@ function Remove-KeyLine([string]$Path, [string]$Blob) {
 # 互通关闭后收回授权：先从本机授权文件删掉这套环境的公钥，再删容器里的私钥。
 # 其余配置保留，重新打开互通时会生成新密钥并沿用原来的选项。
 function Revoke-Hostrun {
-    $keyPath = "a=host; e=/config/.config/claude-vm-hostrun/env; [ ! -f `$e ] || a=`$(. `$e >/dev/null 2>&1; printf %s `${HOST_ALIAS:-host}); k=/config/.ssh/id_`$a"
-    $pub = @(Invoke-Compose exec -T -u abc desktop bash -c "$keyPath; [ ! -f `$k ] || ssh-keygen -y -P '' -f `$k" 2>$null) | Where-Object { $_ -match '^ssh-\S+ [A-Za-z0-9+/=]+' } | Select-Object -First 1
+    $keyPath = 'a=host; e=/config/.config/claude-vm-hostrun/env; [ ! -f "$e" ] || a=$(. "$e" >/dev/null 2>&1; printf %s "${HOST_ALIAS:-host}"); k=/config/.ssh/id_$a'
+    $readKey = ConvertTo-NativeArg ($keyPath + '; [ ! -f "$k" ] || ssh-keygen -y -P "" -f "$k"')
+    $pub = @(Invoke-Compose exec -T -u abc desktop bash -c $readKey 2>$null) | Where-Object { $_ -cmatch '^ssh-\S+ [A-Za-z0-9+/=]+(?:\s|$)' } | Select-Object -First 1
     if (-not $pub) { return }
     $blob = ($pub.Trim() -split '\s+')[1]
     $userAk = Join-Path $env:USERPROFILE '.ssh\authorized_keys'
@@ -865,7 +870,8 @@ function Revoke-Hostrun {
     catch { Write-Host "  ! 没能从 $userAk 删除这套环境的公钥，请手动删除含 hostrun: 的对应行" -ForegroundColor Yellow }
 
     # 管理员用户的授权文件要提权才能改：还能登录就说明公钥在那里
-    $probe = "$keyPath; ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 `$a echo ok"
+    # 不复用已有的 ControlMaster 连接，否则删掉授权后也可能探测成功。
+    $probe = ConvertTo-NativeArg ($keyPath + '; ssh -n -S none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 -- "$a" echo ok')
     $still = @(Invoke-Compose exec -T -u abc desktop bash -c $probe 2>$null) -match '^ok'
     if ($still) {
         $admAk = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
@@ -881,7 +887,7 @@ function Revoke-Hostrun {
         }
         if (-not $removed) { Write-Host "  ! $admAk 里还留着这套环境的公钥（容器里的私钥会被删除）。建议用管理员身份删掉其中含 $($blob.Substring([Math]::Max(0, $blob.Length - 12))) 的那一行" -ForegroundColor Yellow }
     }
-    Invoke-Compose exec -T -u abc desktop bash -c "$keyPath; rm -f `$k `$k.pub" *> $null
+    Invoke-Compose exec -T -u abc desktop bash -c (ConvertTo-NativeArg ($keyPath + '; rm -f -- "$k" "$k.pub"')) *> $null
     if ($LASTEXITCODE -eq 0) { Write-Host '  ✓ 宿主机互通已关闭，容器的 SSH 密钥已删除' -ForegroundColor Green }
     else { Write-Host '  ! 没能删除容器里的 SSH 密钥，请重启这套环境再试一次' -ForegroundColor Yellow }
 }
@@ -889,7 +895,11 @@ function Revoke-Hostrun {
 # 自动启用 Windows OpenSSH Server、配置防火墙与 administrators_authorized_keys 权限，并在容器内跑通 box-hostrun-setup
 function Ensure-Hostrun([bool]$Force) {
     $hr = Get-EnvValue 'HOSTRUN_ENABLED'
-    if ($hr -eq '0' -and -not $Force) { Revoke-Hostrun; return }
+    if ($hr -eq '0' -and -not $Force) {
+        try { Revoke-Hostrun }
+        catch { Write-Host '  ! 未能收回宿主机互通授权，请检查 SSH 密钥后重试' -ForegroundColor Yellow }
+        return
+    }
 
     # 快速检查：已经打通时直接跳过，不弹 UAC
     if (-not $Force -and (Test-PortLocal 22)) {
@@ -1056,27 +1066,72 @@ try {
 # 只认 Chrome / Edge 进程里新出现的可见窗口，不会动到别的程序
 function Add-GcWin {
     if ('GcWin' -as [type]) { return }
-    Add-Type -TypeDefinition @"
+    Add-Type -ErrorAction Stop -TypeDefinition @"
 using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
 public static class GcWin {
     delegate bool EnumProc(IntPtr h, IntPtr l);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
-    [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowLong(IntPtr h, int index);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int n);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [StructLayout(LayoutKind.Sequential)]
+    struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags, uCount, dwTimeout; }
+    [DllImport("user32.dll")] static extern bool FlashWindowEx(ref FLASHWINFO info);
+    static bool IsBrowserWindow(IntPtr h) {
+        var cls = new StringBuilder(64);
+        return IsWindow(h) && GetClassName(h, cls, cls.Capacity) > 0 && cls.ToString() == "Chrome_WidgetWin_1";
+    }
+    // 窗口句柄、实际浏览器进程号、进程启动时间（UTC 文件时间），全部按整数保存。
+    public static string Identity(IntPtr h, string browser) {
+        uint pid;
+        if (!IsBrowserWindow(h) || GetWindowThreadProcessId(h, out pid) == 0) return null;
+        using (var p = System.Diagnostics.Process.GetProcessById((int)pid)) {
+            string name = p.ProcessName.ToLowerInvariant();
+            if (name != "chrome" && name != "msedge") return null;
+            if (!String.IsNullOrEmpty(browser) && !String.Equals(name, System.IO.Path.GetFileNameWithoutExtension(browser), StringComparison.OrdinalIgnoreCase)) return null;
+            return h.ToInt64() + " " + pid + " " + p.StartTime.ToFileTimeUtc();
+        }
+    }
+    public static void Activate(IntPtr h) {
+        if (IsIconic(h)) ShowWindowAsync(h, 9); // SW_RESTORE
+        if (GetForegroundWindow() == h || SetForegroundWindow(h)) return;
+        // 后台线程被拒绝时，临时连接前台线程的输入队列，不模拟按键。
+        IntPtr fg = GetForegroundWindow();
+        uint pid, self = GetCurrentThreadId(), other = GetWindowThreadProcessId(fg, out pid);
+        if (other != 0 && other != self && !IsHungAppWindow(fg) && AttachThreadInput(self, other, true)) {
+            try { if (SetForegroundWindow(h)) return; }
+            finally { AttachThreadInput(self, other, false); }
+        }
+        if (GetForegroundWindow() != h) {
+            var info = new FLASHWINFO { cbSize = (uint)Marshal.SizeOf(typeof(FLASHWINFO)), hwnd = h, dwFlags = 2, uCount = 3, dwTimeout = 0 };
+            FlashWindowEx(ref info);
+        }
+    }
     public static IntPtr[] List(uint[] pids) {
+        const uint GW_OWNER = 4;
+        const int GWL_EXSTYLE = -20, WS_EX_TOOLWINDOW = 0x00000080, WS_EX_NOACTIVATE = 0x08000000;
         var r = new List<IntPtr>();
-        EnumWindows((h, l) => {
-            if (!IsWindowVisible(h) || GetWindowTextLength(h) == 0) return true;
+        if (!EnumWindows((h, l) => {
+            if (!IsWindowVisible(h) || !IsBrowserWindow(h)) return true;
+            if (GetWindow(h, GW_OWNER) != IntPtr.Zero || GetWindowTextLength(h) == 0) return true;
+            if ((GetWindowLong(h, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) return true;
             uint pid; GetWindowThreadProcessId(h, out pid);
             if (Array.IndexOf(pids, pid) >= 0) r.Add(h);
             return true;
-        }, IntPtr.Zero);
+        }, IntPtr.Zero)) throw new InvalidOperationException();
         return r.ToArray();
     }
-    public static string Title(IntPtr h) { var sb = new StringBuilder(256); GetWindowText(h, sb, 256); return sb.ToString(); }
 }
 "@
 }
@@ -1086,20 +1141,70 @@ function Get-BrowserWindows {
     return @([GcWin]::List($pids))
 }
 
-function Open-AppWindow([string]$Browser, [string]$Url, [string]$Title) {
-    $before = @()
-    try { Add-GcWin; $before = Get-BrowserWindows } catch { }
-    Start-Process -FilePath $Browser -ArgumentList "--app=$Url", '--start-maximized'
+function Enter-WindowMutex([string]$Name) {
+    $m = [Threading.Mutex]::new($false, "Local\GoldCage.$Name")
+    try { [void]$m.WaitOne() }
+    catch [Threading.AbandonedMutexException] { }   # 原线程意外退出，当前线程已取得锁
+    catch { $m.Dispose(); throw }
+    return $m
+}
+
+function Open-AppWindow([string]$Browser, [string]$Url) {
+    $size = if ($WindowPort) { '--window-size=1440,900' } else { '--start-maximized' }
+    $lock = $capture = $null
+    $opened = $false
     try {
-        # 每 0.1 秒找一次新窗口；10 秒后还没找到，就按页面标题找（新数据卷第一次启动时标题最多要等 60 秒）
-        for ($i = 0; $i -lt 600; $i++) {
-            $wins = Get-BrowserWindows
-            $hit = $wins | Where-Object { $before -notcontains $_ } | Select-Object -First 1
-            if (-not $hit -and $i -ge 100) { $hit = $wins | Where-Object { $t = [GcWin]::Title($_); $t -eq $Title -or $t -like '*GoldCage 金丝笼*' } | Select-Object -First 1 }
-            if ($hit) { [void][GcWin]::ShowWindow($hit, 3); return }
-            Start-Sleep -Milliseconds 100
+        $port = ([uri]$Url).Port
+        $lock = Enter-WindowMutex "Desktop.$port"
+        $dir = Join-Path $env:LOCALAPPDATA 'GoldCage' -ErrorAction Stop
+        $file = Join-Path $dir "desktop-$port.txt" -ErrorAction Stop
+        # 同一进程的多个后台线程不能同时编译 GcWin。
+        if (-not ('GcWin' -as [type])) {
+            $capture = Enter-WindowMutex 'WindowCapture'
+            Add-GcWin
         }
-    } catch { }
+        if ([IO.File]::Exists($file)) {
+            try {
+                $saved = [IO.File]::ReadAllText($file).Trim()
+                if ($saved -match '^(-?\d+) \d+ \d+$') {
+                    $h = [IntPtr]::new([long]$Matches[1])
+                    $opened = [GcWin]::Identity($h, $null) -ceq $saved
+                }
+            } catch { }
+            if ($opened) { [GcWin]::Activate($h); return }
+            [IO.File]::Delete($file)
+        }
+        # 不同端口同时启动时也要错开窗口快照，否则可能记下对方的窗口。
+        if (-not $capture) { $capture = Enter-WindowMutex 'WindowCapture' }
+        $before = @(Get-BrowserWindows)
+        Start-Process -FilePath $Browser -ArgumentList "--app=$Url", $size -ErrorAction Stop
+        $opened = $true
+        $hit = $null
+        for ($i = 0; $i -lt 100; $i++) {
+            Start-Sleep -Milliseconds 100
+            $new = @(Get-BrowserWindows | Where-Object { $before -notcontains $_ })
+            if ($new.Count -gt 1) { return }
+            if (-not $new.Count) { if ($hit) { return }; continue }
+            # 连续两次只看到同一个新窗口才记录。
+            if (-not $hit) { $hit = $new[0]; continue }
+            if ($hit -ne $new[0]) { return }
+            $identity = [GcWin]::Identity($hit, $Browser)
+            if (-not $identity) { return }
+            if (-not $WindowPort) { [void][GcWin]::ShowWindowAsync($hit, 3) }
+            [void][IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText($file, $identity)
+            return
+        }
+    } catch {
+        if (-not $opened) {
+            try { Start-Process -FilePath $Browser -ArgumentList "--app=$Url", $size -ErrorAction Stop }
+            catch { Start-Process $Url }
+        }
+    } finally {
+        foreach ($m in @($capture, $lock)) {
+            if ($m) { try { $m.ReleaseMutex() } catch { } finally { $m.Dispose() } }
+        }
+    }
 }
 
 # Chrome 优先，其次 Edge（Windows 10/11 自带）；都没有时返回空
@@ -1121,22 +1226,23 @@ function Test-AuthorMode {
     return ($kh -eq '2f1792f6f93acdbae1c68d219296b179a6f3851d2bb3b49c6e14f055606a66d7')
 }
 
-# 和 Mac 版一样用独立的应用窗口打开，并且最大化（桌面分辨率跟着窗口走）：优先 Chrome，其次 Edge（Windows 10/11 自带），都没有时用默认浏览器
+# 优先复用独立的桌面窗口；命令行新开时最大化，控制面板新开时沿用原来的窗口大小。
 function Open-Desktop([string]$url) {
     $browser = Get-Browser
     if ($browser) {
-        $title = Get-EnvValue 'UI_TITLE'; if (-not $title) { $title = 'Desktop' }
-        Open-AppWindow $browser $url $title
+        Open-AppWindow $browser $url
     } else { Start-Process $url }
 }
 
-# 桌面图标「GoldCage 金丝笼」：第一次启动成功后放一个，双击直接用浏览器的独立窗口打开桌面网页
-# （Docker Desktop 开机自启、容器常驻后台，所以不经过脚本）。项目搬家、端口或浏览器变了会自动更新；
-# 用户自己删掉后不再放回（.env 里记 DESKTOP_SHORTCUT=1）；作者自用时不放
+# 启动器的后台线程只打开桌面窗口，不修改环境配置或启动容器。
+if ($WindowPort) { Open-Desktop "http://127.0.0.1:$WindowPort"; return }
+
+# 桌面图标「GoldCage 金丝笼」：第一次启动成功后放一个，双击打开控制面板，按需启动环境。
+# 项目搬家或图标变了会自动更新，用户自己删掉后不再放回（.env 里记 DESKTOP_SHORTCUT=1）；作者自用时不放
 function Update-DesktopShortcut([string]$url) {
     try {
         if (Test-AuthorMode) { return }
-        $startBat = Join-Path $Root 'windows\start.bat'
+        $startBat = Join-Path $Root 'windows\launcher.bat'
         if (-not (Test-Path -LiteralPath $startBat)) { return }
         $desk = [Environment]::GetFolderPath('Desktop')
         if (-not $desk) { return }
@@ -1157,10 +1263,10 @@ function Update-DesktopShortcut([string]$url) {
         $s.Arguments = ''
         $s.WorkingDirectory = $Root
         $s.IconLocation = $iconLoc
-        $s.Description = '打开 GoldCage 隔离桌面'
+        $s.Description = '打开 GoldCage 控制面板'
         $s.Save()
         Set-EnvValue 'DESKTOP_SHORTCUT' '1'
-        if ($isNew) { Write-Host "已在桌面放了「GoldCage 金丝笼」图标，以后双击它就能直接打开。" -ForegroundColor Green }
+        if ($isNew) { Write-Host "已在桌面放了「GoldCage 金丝笼」图标，双击即可打开控制面板。" -ForegroundColor Green }
     } catch { }
 }
 
@@ -2350,7 +2456,7 @@ if ($Action -eq 'hostrun') {
     exit 0
 }
 
-# 容器常驻后台：已经在运行也先同步 .env 出口配置并校验出口 IP 是否变动或落入不支持地区，通过后再打开窗口
+# 如果桌面已经在运行，也先同步 .env 出口配置并校验出口 IP 是否变动或落入不支持地区，通过后再打开窗口
 if ($Action -eq 'start') {
     Sync-OutletFromEnv
     $up = $false
