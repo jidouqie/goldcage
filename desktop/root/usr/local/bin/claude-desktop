@@ -1,0 +1,40 @@
+#!/bin/bash
+# GoldCage 金丝笼 · 作者 jidouqie（全网同名「吉豆茄」）· github.com/jidouqie/goldcage · 禁止去除署名，见 LICENSE-KEEP-ATTRIBUTION
+# 同名入口优先于 /usr/bin，覆盖桌面图标、菜单、协议链接和命令行。
+. /usr/local/lib/xfce-session.sh || exit 1
+bus=(busctl --user --no-pager --auto-start=no --timeout=2)
+
+unavailable() {
+  echo "$1" >&2
+  if [[ "${2:-}" != --check-keyring && -n "$DISPLAY" && -n "$DBUS_SESSION_BUS_ADDRESS" ]]; then
+    timeout 3 notify-send "Claude Desktop" "$1" 2>/dev/null || :
+  fi
+  exit 1
+}
+
+# 只查默认集合的锁定状态，不触发密钥环初始化或解锁。
+for ((i=0; i<15; i++)); do
+  if use_xfce_session && locked="$("${bus[@]}" get-property org.freedesktop.secrets \
+      /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked 2>/dev/null)" && [[ "$locked" == "b false" || "$locked" == "b true" ]]; then
+    break
+  fi
+  sleep 1
+done
+(( i < 15 )) || unavailable "桌面会话或默认密钥环尚未就绪，请等桌面和密钥环服务就绪后重试。" "$1"
+
+# Electron 会把新窗口交给旧进程，不能靠再次点击纠正已经连错总线的实例。
+pid="$(pgrep -o -u "$UID" -x claude-desktop)"
+if [[ -n "$pid" && "$pid" != "$$" ]]; then
+  "${bus[@]}" --no-legend list | awk -v pid="$pid" '$2 == pid {found=1} END {exit !found}' ||
+    unavailable "未确认正在运行的 Claude 已连接桌面总线。请先保存工作，完全退出应用后从桌面图标重开。" "$1"
+  status="Claude 已连接桌面总线"
+else
+  status="Claude 未运行"
+fi
+if [[ "$1" == --check-keyring ]]; then
+  [[ "$locked" == "b false" ]] || unavailable "默认密钥环仍锁定，请在桌面按系统提示解锁后重查。" "$1"
+  echo "默认密钥环已解锁，$status。未检查账号登录。"
+  exit 0
+fi
+# 已连接但仍锁定时由应用触发系统解锁提示，不能在这里自动解锁。
+exec /usr/bin/claude-desktop "$@"
