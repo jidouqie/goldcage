@@ -1,4 +1,4 @@
-# GoldCage 金丝笼 · 作者 jidouqie（全网同名「吉豆茄」）· github.com/jidouqie/goldcage · 禁止去除署名，见 LICENSE-KEEP-ATTRIBUTION
+﻿# GoldCage 金丝笼 · 作者 jidouqie（全网同名「吉豆茄」）· github.com/jidouqie/goldcage · 禁止去除署名，见 LICENSE-KEEP-ATTRIBUTION
 # claude-vm-hostrun Windows 宿主机任务执行与管理引擎（PowerShell 5.1+ 原生实现，无需 tmux / WSL）
 # 由 setup-host.ps1 部署到 $HOME\.config\claude-vm-hostrun\hostjob.ps1，供容器内 hostrun 通过 SSH 调用。
 param(
@@ -108,7 +108,7 @@ function Get-JobCode([string]$n) {
 
 function Drop-Job([string]$n) {
     if (-not $n -or $n.Contains('/') -or $n.Contains('\') -or $n.StartsWith('.')) { return }
-    foreach ($ext in @('runner.ps1', 'cmd.txt', 'out', 'err', 'log', 'exit', 'meta', 'pid', 'childpid')) {
+    foreach ($ext in @('runner.ps1', 'cmd.txt', 'in', 'out', 'err', 'log', 'exit', 'meta', 'pid', 'childpid')) {
         $f = Join-Path $J "$n.$ext"
         if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     }
@@ -314,7 +314,11 @@ else { exit 0 }
         $psi.CreateNoWindow         = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError  = $true
-        $psi.RedirectStandardInput  = [bool]$pipeName
+        $psi.RedirectStandardInput  = $true
+
+        $inFile       = Join-Path $J "$Name.in"
+        $useInFile    = ($pipeName -eq 'FILE' -and (Test-Path -LiteralPath $inFile -PathType Leaf))
+        $useNamedPipe = ([bool]$pipeName -and $pipeName -ne 'FILE')
 
         $proc = New-Object Diagnostics.Process
         $proc.StartInfo = $psi
@@ -337,7 +341,7 @@ else { exit 0 }
         $fsOut = $null; $fsErr = $null; $pipeSrv = $null
         $ps1 = $null; $ps2 = $null; $psIn = $null
         try {
-            $pipeSrv = if ($pipeName) { New-Object IO.Pipes.NamedPipeServerStream($pipeName, [IO.Pipes.PipeDirection]::In, 1) } else { $null }
+            $pipeSrv = if ($useNamedPipe) { New-Object IO.Pipes.NamedPipeServerStream($pipeName, [IO.Pipes.PipeDirection]::In, 1) } else { $null }
             [void]$proc.Start()
             [IO.File]::WriteAllText((Join-Path $J "$Name.childpid"), "$($proc.Id)", $utf8NoBom)
 
@@ -356,7 +360,26 @@ else { exit 0 }
             $h1 = $ps1.BeginInvoke()
             $h2 = $ps2.BeginInvoke()
 
-            if ($pipeSrv) {
+            if ($useInFile) {
+                $fileInCode = {
+                    param([string]$srcPath, [IO.Stream]$dst)
+                    $fsIn = $null
+                    try {
+                        $fsIn = New-Object IO.FileStream($srcPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+                        $b = New-Object byte[] 65536
+                        while (($r = $fsIn.Read($b, 0, $b.Length)) -gt 0) {
+                            $dst.Write($b, 0, $r)
+                        }
+                        $dst.Flush()
+                    } catch { } finally {
+                        if ($fsIn) { try { $fsIn.Dispose() } catch { } }
+                        try { $dst.Close() } catch { }
+                        Remove-Item -LiteralPath $srcPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                $psIn = [PowerShell]::Create().AddScript($fileInCode).AddArgument($inFile).AddArgument($proc.StandardInput.BaseStream)
+                $null = $psIn.BeginInvoke()
+            } elseif ($pipeSrv) {
                 $inCode = {
                     param([IO.Pipes.NamedPipeServerStream]$srv, [IO.Stream]$dst)
                     try {
@@ -372,6 +395,8 @@ else { exit 0 }
                 }
                 $psIn = [PowerShell]::Create().AddScript($inCode).AddArgument($pipeSrv).AddArgument($proc.StandardInput.BaseStream)
                 $null = $psIn.BeginInvoke()
+            } else {
+                try { $proc.StandardInput.Close() } catch { }
             }
 
             $proc.WaitForExit()
@@ -390,18 +415,19 @@ else { exit 0 }
             if ($psIn)  { $psIn.Dispose() }
             if ($fsOut) { $fsOut.Dispose() }
             if ($fsErr) { $fsErr.Dispose() }
-            Remove-Item -LiteralPath $subScript, $userScript, $subSh, $subBat -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $subScript, $userScript, $subSh, $subBat, $inFile -Force -ErrorAction SilentlyContinue
             [IO.File]::WriteAllText((Join-Path $J "$Name.exit"), "$rc`n", $utf8NoBom)
         }
         exit $rc
     }
 
     'run' {
-        $mode     = $Arg3
-        $cwd      = Dec $Arg4
-        $cmd      = Dec $Arg5
-        $vm       = Dec $Arg6
-        $useStdin = ($Arg7 -eq '1' -and $mode -eq 'fg')
+        $mode      = $Arg3
+        $cwd       = Dec $Arg4
+        $cmd       = Dec $Arg5
+        $vm        = Dec $Arg6
+        $stdinKind = if ($mode -ne 'fg') { '0' } elseif ($Arg7 -eq 'file' -or $Arg7 -eq 'FILE') { 'file' } elseif ($Arg7 -eq '1') { 'pipe' } else { '0' }
+        $useStdin  = ($stdinKind -eq 'pipe')
 
         $cwdWin = ($cwd -replace '/', '\')
         if ($cwdWin -match '^[A-Za-z]:$') { $cwdWin = "$cwdWin\" }
@@ -414,7 +440,14 @@ else { exit 0 }
             exit 4
         }
         Prune-Jobs
-        Drop-Job $Name
+        $inFileExisting = Join-Path $J "$Name.in"
+        foreach ($ext in @('runner.ps1', 'cmd.txt', 'out', 'err', 'log', 'exit', 'meta', 'pid', 'childpid')) {
+            $f = Join-Path $J "$Name.$ext"
+            if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        }
+        if ($stdinKind -ne 'file' -and (Test-Path -LiteralPath $inFileExisting)) {
+            Remove-Item -LiteralPath $inFileExisting -Force -ErrorAction SilentlyContinue
+        }
 
         $cmdFile  = Join-Path $J "$Name.cmd.txt"
         $metaFile = Join-Path $J "$Name.meta"
@@ -422,7 +455,7 @@ else { exit 0 }
         $outFile  = Join-Path $J "$Name.out"
         $errFile  = Join-Path $J "$Name.err"
         $logFile  = Join-Path $J "$Name.log"
-        $pipeArg  = if ($useStdin) { "vmjobs-$Name-$PID" } else { 'NONE' }
+        $pipeArg  = if ($stdinKind -eq 'file') { 'FILE' } elseif ($useStdin) { "vmjobs-$Name-$PID" } else { 'NONE' }
 
         [IO.File]::WriteAllText($cmdFile, $cmd, $utf8NoBom)
         $summary = ($cmd -replace "[\r\n]+", ' ; ')

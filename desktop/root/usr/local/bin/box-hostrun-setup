@@ -337,17 +337,20 @@ if [ "$HOST_OS" = "windows" ]; then
   # 注意：Win32-OpenSSH（尤其 DefaultShell=powershell.exe 时）不会向孙进程传递 stdin EOF，ReadToEnd() 会死锁；
   # 改为发送单行 Base64 + 换行，用 ReadLine() 立即读完并解码执行，彻底规避 EOF 死锁与 8191 长度限制。
   BOOT_ENC=$(printf '%s' "\$ProgressPreference='SilentlyContinue'; [Console]::InputEncoding=[Console]::OutputEncoding=New-Object Text.UTF8Encoding(\$false); \$l=[Console]::In.ReadLine(); if(\$l){Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$l)).Replace([string][char]0xFEFF,''))}" | ps_enc)
-  # 整包近 60 KB，部分 Win32-OpenSSH 经 stdin 收这么长的一行会卡到超时，所以优先用 scp 传成脚本文件再执行。
-  # 文件必须带 BOM，否则 PowerShell 5.1 按系统编码解析，中文会乱码；脚本开头删掉自己，不留临时文件。
+  # 整包近 60 KB，Win32-OpenSSH 经 stdin 收长行易触发管道流控卡死（Issue #14），一律优先走 SFTP / SCP 上传成带 UTF-8 BOM 的临时脚本文件执行。
+  # 脚本开头自动删掉自己，不留临时文件，且多实例并发运行互不冲突。
   SETUP_TMP=$(mktemp); SETUP_NAME="goldcage-setup-$$-${RANDOM}.ps1"
   { printf '\xEF\xBB\xBF'
     printf 'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n'
     printf "\$HostJobB64 = '%s'\n" "$HJ_B64"
     cat "$REPO/scripts/setup-host.ps1"
   } > "$SETUP_TMP"
-  if scp -q -o BatchMode=yes -o ConnectTimeout=10 "$SETUP_TMP" "$ALIAS:$SETUP_NAME" 2>/dev/null; then
+  if printf 'put "%s" "%s"\n' "$SETUP_TMP" "$SETUP_NAME" | sftp -q -o BatchMode=yes -o ConnectTimeout=10 -b - "$ALIAS" >/dev/null 2>&1 \
+     || scp -q -o BatchMode=yes -o ConnectTimeout=10 "$SETUP_TMP" "$ALIAS:$SETUP_NAME" 2>/dev/null; then
     SETUP_RC=0
-    HOST_OUT=$(set -o pipefail; ssh -n -o BatchMode=yes "$ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -File $SETUP_NAME" | tr -d '\r') || SETUP_RC=$?
+    SETUP_CMD="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -File $SETUP_NAME"
+    [ "$HOST_LOGIN_SHELL" = "powershell" ] && SETUP_CMD="${SETUP_CMD}; exit \$LASTEXITCODE"
+    HOST_OUT=$(set -o pipefail; ssh -n -o BatchMode=yes "$ALIAS" "$SETUP_CMD" | tr -d '\r') || SETUP_RC=$?
   else
     SETUP_RC=0
     HOST_OUT=$(set -o pipefail; printf '%s\n' "$PS_PAYLOAD_B64" | ssh "$ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $BOOT_ENC" | tr -d '\r') || SETUP_RC=$?

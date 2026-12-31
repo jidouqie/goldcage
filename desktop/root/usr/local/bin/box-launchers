@@ -150,10 +150,7 @@ chown -R 1000:1000 "$H/.local" "$H/Desktop" "$H/.config" 2>/dev/null || true
 # 若桌面会话已启动，立即把所有 .desktop 标记为 XFCE 信任启动器并刷新桌面图标排序
 if command -v gio >/dev/null 2>&1; then
   su -s /bin/bash abc -c '
-    pid="$(pgrep -n xfce4-session 2>/dev/null || true)"
-    [ -n "$pid" ] || exit 0
-    eval "$(tr "\0" "\n" <"/proc/$pid/environ" 2>/dev/null | grep -E "^(DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS)=" | sed "s/^/export /")"
-    [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || exit 0
+    . /usr/local/lib/xfce-session.sh && use_xfce_session || exit 0
     for f in /config/Desktop/*.desktop /config/.local/share/applications/*.desktop; do
       [ -f "$f" ] || continue
       sum="$(sha256sum "$f" | awk "{print \$1}")"

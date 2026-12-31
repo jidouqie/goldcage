@@ -1,0 +1,63 @@
+#!/bin/bash
+# GoldCage 金丝笼 · 作者 jidouqie（全网同名「吉豆茄」）· github.com/jidouqie/goldcage · 禁止去除署名，见 LICENSE-KEEP-ATTRIBUTION
+# 同名入口（/usr/local/bin 优先于 /usr/bin），统一拦截桌面图标、应用菜单、claude:// 协议链接与命令行启动，
+# 确保 Claude Desktop 始终绑定到 XFCE 桌面的真实 D-Bus 会话与 gnome-keyring 密钥环（贡献参考：PR #13 @qpzm7903）。
+
+# shellcheck source=/dev/null
+. /usr/local/lib/xfce-session.sh || exit 1
+bus=(busctl --user --no-pager --auto-start=no --timeout=2)
+
+unavailable() {
+  echo "$1" >&2
+  if [[ "${2:-}" != --check-keyring && -n "${DISPLAY:-}" && -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+    timeout 3 notify-send "Claude Desktop" "$1" 2>/dev/null || :
+  fi
+  exit 1
+}
+
+# 定位真实的 Electron 主进程（排除本包装脚本自身及 --type= 渲染/辅助子进程）
+find_claude_main_pid() {
+  local p cmd
+  for p in $(pgrep -u "${UID:-$(id -u)}" -x claude-desktop 2>/dev/null); do
+    [[ "$p" != "$$" && -r "/proc/$p/cmdline" ]] || continue
+    cmd="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)"
+    case "$cmd" in
+      *--type=*|*/bash\ *|/bin/bash\ *|bash\ *) continue ;;
+      /usr/lib/claude-desktop/claude-desktop*|/usr/bin/claude-desktop*|claude-desktop*)
+        printf '%s\n' "$p"
+        return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# 只查询默认集合的锁定状态，不主动触发密钥环初始化或解锁。
+locked=""
+for ((i = 0; i < 15; i++)); do
+  if use_xfce_session && locked="$("${bus[@]}" get-property org.freedesktop.secrets \
+      /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked 2>/dev/null)" \
+     && [[ "$locked" == "b false" || "$locked" == "b true" ]]; then
+    break
+  fi
+  sleep 1
+done
+(( i < 15 )) || unavailable "桌面会话或默认密钥环尚未就绪，请等桌面加载完成后重试。" "${1:-}"
+
+# Electron 单实例锁会把新窗口请求交给已有主进程，若旧主进程未连接 XFCE 总线则必须先退出重开。
+pid="$(find_claude_main_pid || true)"
+if [[ -n "$pid" ]]; then
+  "${bus[@]}" --no-legend list 2>/dev/null | awk -v pid="$pid" '$2 == pid {found=1} END {exit !found}' ||
+    unavailable "检测到正在运行的 Claude 未连接 XFCE 桌面密钥环总线。请先保存工作，完全退出 Claude 后从桌面图标重开。" "${1:-}"
+  status="Claude 主进程（PID $pid）已连接桌面总线"
+else
+  status="Claude 当前未运行"
+fi
+
+if [[ "${1:-}" == --check-keyring ]]; then
+  [[ "$locked" == "b false" ]] || unavailable "默认密钥环当前处于锁定状态，请在桌面按系统提示解锁后重查。" "${1:-}"
+  echo "默认密钥环已解锁，$status"
+  exit 0
+fi
+
+# 若密钥环仍处于锁定状态，交由应用自身在桌面内触发系统解锁弹窗。
+exec /usr/bin/claude-desktop "$@"

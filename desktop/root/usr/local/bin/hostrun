@@ -258,30 +258,148 @@ ps_enc() {
   perl -MEncode -MMIME::Base64 -e 'local $/; my $s = <STDIN>; print encode_base64(Encode::encode("UTF-16LE", $s), "");'
 }
 
-# 若 Windows 宿主机上的 ~/.config/claude-vm-hostrun/hostjob.ps1 被误删，自动重新部署一份
-deploy_win_engine() {
-  local hj_src="$REPO/scripts/hostjob.ps1" hj_b64 payload_b64 boot_enc
-  [ -f "$hj_src" ] || { err "容器内找不到 ${hj_src}，请重新运行 box-hostrun-setup"; return 1; }
-  hj_b64=$(base64 < "$hj_src" | tr -d '\n')
-  payload_b64=$(printf '%s' "\$b = '${hj_b64}'; \$h = if (\$env:USERPROFILE) { \$env:USERPROFILE } else { \$HOME }; \$d = Join-Path \$h '.config\\claude-vm-hostrun'; New-Item -ItemType Directory -Force -Path \$d | Out-Null; [IO.File]::WriteAllText((Join-Path \$d 'hostjob.ps1'), [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$b)).TrimStart([char]0xFEFF), (New-Object Text.UTF8Encoding(\$true)))" | base64 | tr -d '\n')
-  boot_enc=$(printf '%s' "\$ProgressPreference='SilentlyContinue'; [Console]::InputEncoding=[Console]::OutputEncoding=New-Object Text.UTF8Encoding(\$false); \$l=[Console]::In.ReadLine(); if(\$l){Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$l)).TrimStart([char]0xFEFF))}" | ps_enc)
-  # shellcheck disable=SC2029
-  printf '%s\n' "$payload_b64" | ssh "$HOST_ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $boot_enc" >/dev/null 2>&1
+# 通过 SFTP（优先，支持自动建父目录与原子重命名）或 SCP 向 Windows 宿主机上传文件，彻底避开 Win32-OpenSSH 标准输入大数据流控卡死（Issue #14）
+win_upload_file() {
+  local src="$1" dst_rel="$2" atomic="${3:-0}" batch="" dir_cur="" part tmp_rel
+  case "$dst_rel" in
+    */*)
+      local parent="${dst_rel%/*}"
+      local IFS='/'
+      for part in $parent; do
+        [ -n "$part" ] || continue
+        dir_cur="${dir_cur:+$dir_cur/}$part"
+        batch="${batch}-mkdir \"${dir_cur}\"\n"
+      done
+      ;;
+  esac
+  if [ "$atomic" = "1" ]; then
+    tmp_rel="${dst_rel}.tmp.$$.${RANDOM}"
+    batch="${batch}put \"${src}\" \"${tmp_rel}\"\n-rm \"${dst_rel}\"\nrename \"${tmp_rel}\" \"${dst_rel}\"\n"
+  else
+    batch="${batch}put \"${src}\" \"${dst_rel}\"\n"
+  fi
+  if printf '%b' "$batch" | sftp -q -o BatchMode=yes -o ConnectTimeout=10 -b - "$HOST_ALIAS" >/dev/null 2>&1; then
+    return 0
+  fi
+  scp -q -o BatchMode=yes -o ConnectTimeout=10 "$src" "${HOST_ALIAS}:${dst_rel}" >/dev/null 2>&1
 }
 
-# 将本地标准输入按行编码为 Base64 + __EOF__ 帧发送给 Windows hostjob.ps1（规避 Win32-OpenSSH 不传递 stdin EOF 的缺陷）
-feed_win_stdin() {
-  if [ -t 0 ]; then
-    printf '__EOF__\n'
-  else
-    perl -MMIME::Base64 -e '
-      my $buf;
-      while (read(STDIN, $buf, 16384)) {
-        print encode_base64($buf, ""), "\n";
+# 若 Windows 宿主机上的 ~/.config/claude-vm-hostrun/hostjob.ps1 被误删，通过 SFTP/SCP 原子重传（避免经 SSH stdin 传大包卡死，支持多进程并发部署）
+deploy_win_engine() {
+  local hj_src="$REPO/scripts/hostjob.ps1" hj_tmp rc=0
+  [ -f "$hj_src" ] || { err "容器内找不到 ${hj_src}，请重新运行 box-hostrun-setup"; return 1; }
+  hj_tmp=$(mktemp) || return 1
+  { printf '\xEF\xBB\xBF'; sed '1s/^\xEF\xBB\xBF//' "$hj_src"; } > "$hj_tmp"
+  win_upload_file "$hj_tmp" ".config/claude-vm-hostrun/hostjob.ps1" 1 || rc=$?
+  rm -f "$hj_tmp"
+  return $rc
+}
+
+# 安全采集本地标准输入到临时文件（返回 0 表示确有非空输入并已写入 $1；返回 1 表示无输入）：
+# - 终端（tty）或 /dev/null 直接跳过（0ms）；
+# - 普通文件直接读取剩余字节（支持几十 MB 大文件重定向）；
+# - 管道（pipe）：若 60ms 内无数据且写端仅被当前进程的祖先进程（如 Claude Code / Node 工具执行器或外层 heredoc）持有、没有任何兄弟管道生产进程，立即视为无输入返回，绝不死等；若确有兄弟生产进程（如 slow_cmd | hostrun）则耐心读到 EOF；
+# - 套接字（socket）：若 1 秒内无任何数据且未关闭（Claude Code heredoc / 空闲 socketpair），视为无输入返回（参考 Issue #14 @liyuqibtobab）。
+capture_stdin_to_file() {
+  local out_file="$1"
+  [ -t 0 ] && return 1
+  perl -e '
+    use strict;
+    use warnings;
+    my $dst = $ARGV[0];
+    my $lnk = readlink("/proc/self/fd/0");
+    exit 1 if defined($lnk) && $lnk eq "/dev/null";
+
+    sub drain_to_file {
+      my ($first, $path) = @_;
+      open(my $fh, ">:raw", $path) or exit 2;
+      my $total = 0;
+      if (defined($first) && length($first)) {
+        syswrite($fh, $first);
+        $total += length($first);
       }
-      print "__EOF__\n";
-    '
-  fi
+      my $buf = "";
+      while (1) {
+        my $r = sysread(STDIN, $buf, 65536);
+        last if !defined($r) || $r <= 0;
+        syswrite($fh, $buf);
+        $total += $r;
+      }
+      close($fh);
+      exit($total > 0 ? 0 : 1);
+    }
+
+    if (-f STDIN) {
+      drain_to_file("", $dst);
+    }
+
+    my $rin = "";
+    vec($rin, fileno(STDIN), 1) = 1;
+    my $n = select($rin, undef, undef, 0.06);
+    if ($n && $n > 0) {
+      my $first = "";
+      my $r = sysread(STDIN, $first, 65536);
+      exit 1 if !defined($r) || $r <= 0;
+      drain_to_file($first, $dst);
+    }
+
+    if (-p STDIN && defined($lnk) && $lnk =~ /^pipe:\[\d+\]$/) {
+      my %anc;
+      my $cur = $$;
+      while ($cur && $cur > 1 && !$anc{$cur}++) {
+        if (open(my $sf, "<", "/proc/$cur/stat")) {
+          my $st = <$sf> // "";
+          close($sf);
+          $cur = ($st =~ /\)\s+\S+\s+(\d+)\s/) ? int($1) : 0;
+        } else {
+          last;
+        }
+      }
+      my $has_sibling_writer = 0;
+      if (opendir(my $pd, "/proc")) {
+        while (my $e = readdir($pd)) {
+          next unless $e =~ /^\d+$/;
+          my $pid = int($e);
+          next if $anc{$pid};
+          if (opendir(my $fd_dir, "/proc/$pid/fd")) {
+            while (my $f = readdir($fd_dir)) {
+              next unless $f =~ /^\d+$/;
+              my $t = readlink("/proc/$pid/fd/$f");
+              if (defined($t) && $t eq $lnk) {
+                $has_sibling_writer = 1;
+                last;
+              }
+            }
+            closedir($fd_dir);
+          }
+          last if $has_sibling_writer;
+        }
+        closedir($pd);
+      }
+      exit 1 unless $has_sibling_writer;
+      drain_to_file("", $dst);
+    }
+
+    if (-S STDIN) {
+      my $r2 = "";
+      vec($r2, fileno(STDIN), 1) = 1;
+      my $n2 = select($r2, undef, undef, 0.94);
+      exit 1 unless $n2 && $n2 > 0;
+      my $first = "";
+      my $r = sysread(STDIN, $first, 65536);
+      exit 1 if !defined($r) || $r <= 0;
+      drain_to_file($first, $dst);
+    }
+
+    my $r3 = "";
+    vec($r3, fileno(STDIN), 1) = 1;
+    my $n3 = select($r3, undef, undef, 0.94);
+    exit 1 unless $n3 && $n3 > 0;
+    my $first = "";
+    my $r = sysread(STDIN, $first, 65536);
+    exit 1 if !defined($r) || $r <= 0;
+    drain_to_file($first, $dst);
+  ' "$out_file"
 }
 
 # 构建调用 Windows hostjob.ps1 的短编码命令（约 300 字符，远低于 cmd.exe 8191 长度上限，且不占用标准输入）
@@ -1061,33 +1179,32 @@ nflag=""; stdin_flag="1"
 if [ "$stdin_mode" = n ]; then nflag="-n"; stdin_flag="0"; fi
 
 if [ "$HOST_OS" = "windows" ]; then
-  enc_fg=$(build_win_encoded run "$name" fg "$(b64 "$hdir")" "$(b64 "$cmd")" "$(b64 "$VM_NAME")" "$stdin_flag")
-  fg_cmd_str=$(win_ps_cmd "$enc_fg")
+  stdin_tmp=""
+  win_stdin_arg="0"
   if [ "$stdin_flag" = "1" ]; then
     stdin_tmp=$(mktemp)
-    feed_win_stdin > "$stdin_tmp"
-    # shellcheck disable=SC2029,SC2086
-    ( set -o pipefail; ssh "$HOST_ALIAS" "$fg_cmd_str" < "$stdin_tmp" | LC_ALL=C tr -d '\r' ) &
-    SSH_PID=$!
-    wait "$SSH_PID"; rc=$?
-    if [ $rc -eq 98 ] && deploy_win_engine; then
-      # shellcheck disable=SC2029,SC2086
-      ( set -o pipefail; ssh "$HOST_ALIAS" "$fg_cmd_str" < "$stdin_tmp" | LC_ALL=C tr -d '\r' ) &
-      SSH_PID=$!
-      wait "$SSH_PID"; rc=$?
+    if capture_stdin_to_file "$stdin_tmp" && [ -s "$stdin_tmp" ]; then
+      if win_upload_file "$stdin_tmp" ".cache/vmjobs/${name}.in" 0; then
+        win_stdin_arg="file"
+      else
+        rm -f "$stdin_tmp"
+        err "通过 SFTP/SCP 向 Windows 宿主机上传标准输入失败（请确认宿主机 OpenSSH 已启用 SFTP）"
+        exit 1
+      fi
     fi
     rm -f "$stdin_tmp"
-  else
+  fi
+  enc_fg=$(build_win_encoded run "$name" fg "$(b64 "$hdir")" "$(b64 "$cmd")" "$(b64 "$VM_NAME")" "$win_stdin_arg")
+  fg_cmd_str=$(win_ps_cmd "$enc_fg")
+  # shellcheck disable=SC2029,SC2086
+  ( set -o pipefail; ssh -n "$HOST_ALIAS" "$fg_cmd_str" | LC_ALL=C tr -d '\r' ) &
+  SSH_PID=$!
+  wait "$SSH_PID"; rc=$?
+  if [ $rc -eq 98 ] && deploy_win_engine; then
     # shellcheck disable=SC2029,SC2086
     ( set -o pipefail; ssh -n "$HOST_ALIAS" "$fg_cmd_str" | LC_ALL=C tr -d '\r' ) &
     SSH_PID=$!
     wait "$SSH_PID"; rc=$?
-    if [ $rc -eq 98 ] && deploy_win_engine; then
-      # shellcheck disable=SC2029,SC2086
-      ( set -o pipefail; ssh -n "$HOST_ALIAS" "$fg_cmd_str" | LC_ALL=C tr -d '\r' ) &
-      SSH_PID=$!
-      wait "$SSH_PID"; rc=$?
-    fi
   fi
 else
   # shellcheck disable=SC2029,SC2086
