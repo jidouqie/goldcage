@@ -1938,8 +1938,16 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                 $em = Read-EnvMap $ef
                 $sbRel = if ($em['SINGBOX_CONFIG']) { $em['SINGBOX_CONFIG'] } elseif ($inst -eq 'default') { './proxy/sing-box.json' } else { "./instances/$inst/sing-box.json" }
                 $sbAbsUpd = Join-Path $Root (($sbRel -replace '^\./','') -replace '/','\')
-                $apFile = Join-Path (Split-Path -Parent $sbAbsUpd) '.proxy-applied'
-                Remove-Item -LiteralPath $apFile -Force -ErrorAction SilentlyContinue
+                # 缺少快照会触发老实例保护。停止时重绘后也保留标记，直到 Sync-OutletFromEnv 写入新快照。
+                try {
+                    $apDir = Split-Path -Parent $sbAbsUpd
+                    $apFile = Join-Path $apDir '.proxy-applied'
+                    [void][IO.Directory]::CreateDirectory($apDir)
+                    [IO.File]::WriteAllText($apFile, "outlet-changed`n", (New-Object Text.UTF8Encoding($false)))
+                } catch {
+                    Send-JsonResponse $stream '200 OK' @{ ok = $false; error = "无法写入出口更新标记：$($_.Exception.Message)" }
+                    $client.Close(); continue
+                }
                 $isRunning = Test-DesktopRunning $inst
                 # 停止状态下也立即同步重绘本地 sing-box.json（避免关闭 WG 后旧 sing-box.json 里仍残留 endpoints）
                 if (-not $isRunning) {

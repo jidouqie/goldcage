@@ -293,6 +293,73 @@ check_server
 perl -MJSON::PP -e 'my $r = decode_json(<>); die "missing\n" unless encode_json($r->{ok}) eq "false" && $r->{error}' missing.json
 passed
 
+title="面板切换出口重绘端口配置，老实例首次同步保留原节点"
+(
+  mkdir -p instances/outlet
+  sb=instances/outlet/sing-box.json
+  applied=instances/outlet/.proxy-applied
+  printf 'SINGBOX_CONFIG=%s\nPROXY_MODE=port\nPROXY_PORT=7890\n' "$sb" > instances/outlet/.env
+  instance_use outlet
+  node=trojan://test@node.test:443
+  perl proxy/render-singbox.pl --mode node --uri "$node" > trojan.json
+  cp trojan.json "$sb"
+  sync_outlet_from_env
+  cmp trojan.json "$sb"
+  [[ $(<"$applied") == 'port|443||' ]] || die "老实例未按原节点端口补记快照"
+
+  update_port() {
+    "${post[@]}" -d '{"instance":"outlet","mode":"port","port":"'"$1"'"}' "$LAUNCHER_URL/api/update-outlet" > outlet.json
+  }
+  check_port_switch() {
+    record_proxy_applied
+    update_port "$1"
+    perl -0777 -MJSON::PP -e '
+      my $port = shift;
+      my $r = decode_json(scalar <>);
+      die encode_json($r) unless $r->{ok};
+      my $cfg = decode_json(scalar <>);
+      my $ob = $cfg->{outbounds}[0];
+      die "expected plain SOCKS on $port\n" unless !exists $cfg->{endpoints}
+          && $ob->{type} eq "socks" && $ob->{server} eq "host.docker.internal" && $ob->{server_port} == $port;
+    ' "$1" outlet.json "$sb"
+    [[ $(get_env PROXY_PORT) == "$1" && $(<"$applied") == "port|$1||" ]] || die "端口或快照未更新为 $1"
+  }
+
+  # 同端口关闭 WireGuard、节点改默认端口、其他端口改默认端口。
+  key="$(perl -MMIME::Base64 -e 'print encode_base64("x" x 32, "")')"
+  wg="wireguard://$key@wg.test:51820?address=10.0.0.2/32&publickey=$key"
+  set_env PROXY_PORT 7897
+  set_env PROXY_WG_URL "$wg"
+  perl proxy/render-singbox.pl --mode port --port 7897 --wg "$wg" > "$sb"
+  check_port_switch 7897
+  set_env PROXY_MODE node
+  set_env PROXY_NODE_URL "$node"
+  cp trojan.json "$sb"
+  check_port_switch 7890
+  set_env PROXY_PORT 7897
+  perl proxy/render-singbox.pl --mode port --port 7897 > "$sb"
+  check_port_switch 7890
+
+  # 标记写不进去时必须报错，不能继续同步。
+  cp "$sb" before.json
+  mv "$applied" saved-spec
+  mkdir "$applied"
+  update_port 7897
+  perl -MJSON::PP -e 'my $r = decode_json(<>); die "marker write\n" unless !$r->{ok} && $r->{error}' outlet.json
+  cmp before.json "$sb"
+)
+perl -0777 - "$src/launcher/server.pl" "$src/launcher/server.ps1" <<'PERL'
+use strict;
+use warnings;
+my ($mac) = <> =~ /^(sub handle_update_outlet .*?^\})/ms;
+my ($win) = <> =~ m!if \(\$path -eq '/api/update-outlet'\) (.*?^            \})!ms;
+my ($marker) = ($mac // '') =~ /printf "([\w-]+)\\n" > "\$ap_file"/;
+die "Mac outlet marker\n" unless $marker && $mac !~ /rm -f.*(?:instance_proxy_applied_file|\$ap_file|\.proxy-applied)/;
+die "Windows outlet marker\n" unless $win && $win =~ /WriteAllText\(\$apFile, "\Q$marker\E`n"/
+    && $win !~ /Remove-Item.*(?:\$apFile|\.proxy-applied)/;
+PERL
+passed
+
 title="短暂无响应复用原启动器，进程已退出才重新启动"
 old_url="$LAUNCHER_URL"
 kill -STOP "$server"

@@ -1477,7 +1477,9 @@ sub handle_update_outlet {
     } else {
         $upd .= "set_env PROXY_MODE port; set_env PROXY_PORT " . shell_quote($port) . "; set_env PROXY_NODE_URL ''; set_env PROXY_SUB_NODE ''; ";
     }
-    $upd .= "rm -f \"\$(instance_proxy_applied_file)\"; sync_outlet_from_env; "
+    # 缺少快照会触发老实例保护。写入不含 | 的标记，让同步重新生成配置。
+    $upd .= 'ap_file=$(instance_proxy_applied_file); mkdir -p "$(dirname "$ap_file")"; '
+          . 'printf "outlet-changed\n" > "$ap_file"; sync_outlet_from_env; '
           . "if [ -n \"\$(dc ps -q net 2>/dev/null)\" ]; then "
           . "  if probe_proxy_geoip && ! is_claude_unsupported_cc \"\$PROBED_CC\"; then "
           . "    cur_tz=\$(get_env BOX_TZ); "
