@@ -42,7 +42,7 @@ function Test-LocalPort([int]$P) {
 }
 
 function Open-AppWindow {
-    param([string]$Url, [string]$Size = '1160,800', [switch]$IsolatedApp)
+    param([string]$Url, [string]$Size = '1160,800', $PanelService)
     $pf86 = ${env:ProgramFiles(x86)}
     $candidates = @(
         "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
@@ -54,10 +54,21 @@ function Open-AppWindow {
     foreach ($exe in $candidates) {
         if ($exe -and (Test-Path -LiteralPath $exe)) {
             $argList = @("--app=$Url", "--window-size=$Size")
-            if ($IsolatedApp) {
+            if ($PanelService) {
                 $profDir = Join-Path $Root '.launcher-app-profile'
-                [void][IO.Directory]::CreateDirectory($profDir)
-                $argList += @("--user-data-dir=$profDir", '--no-first-run', '--no-default-browser-check')
+                # Start-Process 会用空格拼接参数，安装路径可能含空格。
+                $argList += @(('--user-data-dir="' + $profDir + '"'), '--no-first-run', '--no-default-browser-check')
+                try {
+                    [void][IO.Directory]::CreateDirectory($profDir)
+                    if ($panelKey) {
+                        $spec = @{
+                            Key = $panelKey; Browser = $exe; Arguments = $argList; ProfileDir = $profDir
+                            Service = "$($PanelService.pid):$($PanelService.version)"
+                        }
+                        # 在双击启动器的主线程同步开窗，等窗口记录写完再释放安装目录的锁。
+                        if (& $GoldCagePs1 -WindowPort ([uri]$Url).Port -LauncherWindow $spec -ErrorAction Stop) { return }
+                    }
+                } catch { }   # 窗口管理不可用时，仍按原参数直接启动浏览器。
             }
             Start-Process -FilePath $exe -ArgumentList $argList | Out-Null
             return
@@ -296,7 +307,7 @@ function Stop-OutdatedPanel([int]$ServiceId, [int]$ServicePort) {
     finally { if ($null -ne $old) { $old.Dispose() } }
 }
 
-if (-not $Daemon) {
+function Start-Launcher {
     $appOk = Install-WindowsGoldCageApp
     for ($i = 0; $i -lt 60; $i++) {
         $st = ''
@@ -317,7 +328,7 @@ if (-not $Daemon) {
                     $ListenPort = $oldPort
                     continue
                 }
-                if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$oldPort" -IsolatedApp }
+                if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$oldPort" -PanelService $ping }
                 Write-Host "✓ GoldCage 启动器已在运行：http://127.0.0.1:$oldPort" -ForegroundColor Green
                 exit 0
             }
@@ -346,7 +357,7 @@ if (-not $Daemon) {
                 try {
                     $ping = Invoke-RestMethod -UseBasicParsing -TimeoutSec 1 -Uri "http://127.0.0.1:$prt/api/ping"
                     if ($ping.ok) {
-                        if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$prt" -IsolatedApp }
+                        if (-not $NoBrowser) { Open-AppWindow "http://127.0.0.1:$prt" -PanelService $ping }
                         Write-Host "✓ GoldCage 启动器已启动：http://127.0.0.1:$prt" -ForegroundColor Green
                         if ($appOk) { Write-Host "✓ 已在桌面与开始菜单安装「GoldCage」应用，点击即可独立窗口操作 Claude" -ForegroundColor Green }
                         exit 0
@@ -365,6 +376,26 @@ if (-not $Daemon) {
         [void][System.Windows.Forms.MessageBox]::Show("GoldCage 启动器没有打开成功：$why。`n`n可能是端口被占用，或被安全软件拦截。想看详细报错，请在 PowerShell 里运行：`n`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Daemon", 'GoldCage')
     }
     exit 1
+}
+
+if (-not $Daemon) {
+    # 锁要覆盖读取 .launcher-state、启动服务和开窗，否则同时双击可能各起一个端口。
+    $panelLock = $null
+    try {
+        $folder = [IO.Path]::GetFullPath($Root).TrimEnd('\').ToUpperInvariant()
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { $panelKey = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($folder))).Replace('-', '') }
+        finally { $hash.Dispose() }
+        $panelLock = [Threading.Mutex]::new($false, "Local\GoldCage.Panel.$panelKey")
+        try { [void]$panelLock.WaitOne() } catch [Threading.AbandonedMutexException] { }
+    } catch {
+        if ($panelLock) { $panelLock.Dispose() }
+        $panelLock = $panelKey = $null
+    }
+    try { Start-Launcher }
+    finally {
+        if ($panelLock) { try { $panelLock.ReleaseMutex() } finally { $panelLock.Dispose() } }
+    }
 }
 
 # ================= Daemon 模式：127.0.0.1 本地安全 HTTP/JSON 服务 =================

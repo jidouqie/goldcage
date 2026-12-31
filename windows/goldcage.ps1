@@ -21,7 +21,8 @@ param(
     [string]$Wg = '',
     [switch]$PureIsolation,
     [Parameter(DontShow=$true)][ValidateRange(1,65535)][int]$WindowPort,
-    [Parameter(ValueFromRemainingArguments = $true)][string[]]$PassArgs = @()
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$PassArgs = @(),
+    [Parameter(DontShow=$true)][hashtable]$LauncherWindow
 )
 
 $ErrorActionPreference = 'Continue'
@@ -1075,6 +1076,9 @@ public static class GcWin {
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowLong(IntPtr h, int index);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -1082,6 +1086,8 @@ public static class GcWin {
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
@@ -1103,20 +1109,61 @@ public static class GcWin {
             return h.ToInt64() + " " + pid + " " + p.StartTime.ToFileTimeUtc();
         }
     }
+    // SetForegroundWindow 返回成功也可能只闪任务栏。前台切换是异步的，三次合计等约 240ms。
+    static bool WaitForForeground(IntPtr h) {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        while (GetForegroundWindow() != h) {
+            if (timer.ElapsedMilliseconds >= 80) return false;
+            System.Threading.Thread.Sleep(10);
+        }
+        return true;
+    }
     public static void Activate(IntPtr h) {
         if (IsIconic(h)) ShowWindowAsync(h, 9); // SW_RESTORE
-        if (GetForegroundWindow() == h || SetForegroundWindow(h)) return;
-        // 后台线程被拒绝时，临时连接前台线程的输入队列，不模拟按键。
+        if (GetForegroundWindow() == h) return;
+        SetForegroundWindow(h);
+        if (WaitForForeground(h)) return;
+
+        // 后台线程被拒绝时，临时连接前台线程的输入队列，先断开再等焦点。
         IntPtr fg = GetForegroundWindow();
+        if (fg == h) return;
         uint pid, self = GetCurrentThreadId(), other = GetWindowThreadProcessId(fg, out pid);
         if (other != 0 && other != self && !IsHungAppWindow(fg) && AttachThreadInput(self, other, true)) {
-            try { if (SetForegroundWindow(h)) return; }
-            finally { AttachThreadInput(self, other, false); }
+            try {
+                BringWindowToTop(h);
+                SetForegroundWindow(h);
+            } finally { AttachThreadInput(self, other, false); }
+            if (WaitForForeground(h)) return;
         }
-        if (GetForegroundWindow() != h) {
+        // 拿不到焦点也尽量让窗口可见，保留用户原有的置顶设置。
+        const int GWL_EXSTYLE = -20, WS_EX_TOPMOST = 0x8;
+        const uint flags = 0x1 | 0x2 | 0x40; // SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        bool topmost = (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        try { SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, flags); } // HWND_TOPMOST
+        finally {
+            if (!topmost) SetWindowPos(h, new IntPtr(-2), 0, 0, 0, 0, flags); // HWND_NOTOPMOST
+        }
+        if (!WaitForForeground(h)) {
             var info = new FLASHWINFO { cbSize = (uint)Marshal.SizeOf(typeof(FLASHWINFO)), hwnd = h, dwFlags = 2, uCount = 3, dwTimeout = 0 };
             FlashWindowEx(ref info);
         }
+    }
+    // 「在当前窗口打开」会把面板变为桌面，不再把它当面板激活或关闭。
+    public static bool IsPanel(IntPtr h) {
+        var title = new StringBuilder(512);
+        return GetWindowText(h, title, title.Capacity) > 0 && title.ToString().Contains("GoldCage 启动器");
+    }
+    public static bool RefreshPanel(IntPtr h) {
+        const uint WM_APPCOMMAND = 0x0319, SMTO_ABORTIFHUNG = 2;
+        const int APPCOMMAND_BROWSER_REFRESH = 3;
+        IntPtr handled;
+        return SendMessageTimeout(h, WM_APPCOMMAND, h, new IntPtr(APPCOMMAND_BROWSER_REFRESH << 16),
+            SMTO_ABORTIFHUNG, 1000, out handled) != IntPtr.Zero && handled != IntPtr.Zero;
+    }
+    public static void ClosePanel(IntPtr h) {
+        const uint WM_CLOSE = 0x0010;
+        if (!PostMessage(h, WM_CLOSE, IntPtr.Zero, IntPtr.Zero)) return;
+        for (int i = 0; i < 40 && IsWindow(h); i++) System.Threading.Thread.Sleep(25);
     }
     public static IntPtr[] List(uint[] pids) {
         const uint GW_OWNER = 4;
@@ -1149,40 +1196,94 @@ function Enter-WindowMutex([string]$Name) {
     return $m
 }
 
-function Open-AppWindow([string]$Browser, [string]$Url) {
-    $size = if ($WindowPort) { '--window-size=1440,900' } else { '--start-maximized' }
+# 旧版面板没有窗口记录。只认本目录的独立浏览器配置和面板标题，不碰普通浏览器。
+function Find-PanelWindow([string]$ProfileDir, [string[]]$Record) {
+    $pattern = '(?:^|\s)"?--user-data-dir="?' + [regex]::Escape($ProfileDir) + '"?(?=\s|$)'
+    $filter = "(Name = 'chrome.exe' OR Name = 'msedge.exe') AND CommandLine LIKE '%--user-data-dir=%'"
+    foreach ($proc in (Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop)) {
+        if ($proc.CommandLine -match '\s--type=' -or $proc.CommandLine -notmatch $pattern) { continue }
+        foreach ($handle in [GcWin]::List([uint32[]]@($proc.ProcessId))) {
+            if (-not [GcWin]::IsPanel($handle)) { continue }
+            $identity = [GcWin]::Identity($handle, $null)
+            if (-not $identity) { continue }
+            # 浏览器可能复用旧进程，只有找不到相符的记录时才参考启动参数。
+            if ($Record.Count -eq 3 -and $Record[0] -ceq $identity) { $appPort = $Record[1] }
+            elseif ($proc.CommandLine -match '\s"?--app=http://127\.0\.0\.1:(\d+)/?"?(?=\s|$)') {
+                $appPort = $Matches[1]
+            } else { continue }
+            return @{ Handle = $handle; Identity = $identity; Port = $appPort }
+        }
+    }
+}
+
+function Save-WindowRecord([string]$Path, [string]$Identity) {
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+    if ($LauncherWindow) { $Identity += "`n$WindowPort`n$($LauncherWindow.Service)" }
+    [IO.File]::WriteAllText($Path, $Identity)
+}
+
+function Open-TrackedWindow([string]$Browser, [string]$Url) {
+    if ($LauncherWindow) { $browserArgs = $LauncherWindow.Arguments }
+    else {
+        $size = if ($WindowPort) { '--window-size=1440,900' } else { '--start-maximized' }
+        $browserArgs = @("--app=$Url", $size)
+    }
     $lock = $capture = $null
     $opened = $false
     try {
         $port = ([uri]$Url).Port
-        $lock = Enter-WindowMutex "Desktop.$port"
         $dir = Join-Path $env:LOCALAPPDATA 'GoldCage' -ErrorAction Stop
-        $file = Join-Path $dir "desktop-$port.txt" -ErrorAction Stop
+        if ($LauncherWindow) {
+            # server.ps1 已持有本目录的面板锁。端口可能变化，所以放在记录内容里。
+            $file = Join-Path $dir "panel-$($LauncherWindow.Key).txt" -ErrorAction Stop
+        } else {
+            $lock = Enter-WindowMutex "Desktop.$port"
+            $file = Join-Path $dir "desktop-$port.txt" -ErrorAction Stop
+        }
         # 同一进程的多个后台线程不能同时编译 GcWin。
         if (-not ('GcWin' -as [type])) {
             $capture = Enter-WindowMutex 'WindowCapture'
             Add-GcWin
         }
-        if ([IO.File]::Exists($file)) {
+        $record = @()
+        if ([IO.File]::Exists($file)) { $record = @([IO.File]::ReadAllLines($file)) }
+        $sameTarget = if ($LauncherWindow) {
+            $record.Count -eq 3 -and $record[1] -eq "$port" -and $record[2] -ceq $LauncherWindow.Service
+        } else { $record.Count -eq 1 }
+        if ($sameTarget -and $record[0] -match '^(-?\d+) \d+ \d+$') {
+            $valid = $false
             try {
-                $saved = [IO.File]::ReadAllText($file).Trim()
-                if ($saved -match '^(-?\d+) \d+ \d+$') {
-                    $h = [IntPtr]::new([long]$Matches[1])
-                    $opened = [GcWin]::Identity($h, $null) -ceq $saved
-                }
+                $h = [IntPtr]::new([long]$Matches[1])
+                $valid = [GcWin]::Identity($h, $null) -ceq $record[0]
             } catch { }
-            if ($opened) { [GcWin]::Activate($h); return }
-            [IO.File]::Delete($file)
+            if ($valid -and ([bool]$LauncherWindow -eq [GcWin]::IsPanel($h))) { [GcWin]::Activate($h); return }
         }
+        if ($LauncherWindow) {
+            # 换服务或接管旧版窗口时，刷新、关闭前额外核对浏览器配置目录。
+            $panel = Find-PanelWindow $LauncherWindow.ProfileDir $record
+            if ($panel) {
+                if ($panel.Port -eq "$port") {
+                    [GcWin]::Activate($panel.Handle)
+                    if ([GcWin]::RefreshPanel($panel.Handle)) {
+                        $opened = $true
+                        Save-WindowRecord $file $panel.Identity
+                        return
+                    }
+                }
+                # 地址已失效或浏览器不支持刷新命令，换成新地址的面板。
+                [GcWin]::ClosePanel($panel.Handle)
+            }
+        }
+        if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
         # 不同端口同时启动时也要错开窗口快照，否则可能记下对方的窗口。
         if (-not $capture) { $capture = Enter-WindowMutex 'WindowCapture' }
         $before = @(Get-BrowserWindows)
-        Start-Process -FilePath $Browser -ArgumentList "--app=$Url", $size -ErrorAction Stop
+        Start-Process -FilePath $Browser -ArgumentList $browserArgs -ErrorAction Stop
         $opened = $true
         $hit = $null
         for ($i = 0; $i -lt 100; $i++) {
             Start-Sleep -Milliseconds 100
-            $new = @(Get-BrowserWindows | Where-Object { $before -notcontains $_ })
+            $new = @(Get-BrowserWindows | Where-Object { $before -notcontains $_ -and ([bool]$LauncherWindow -eq [GcWin]::IsPanel($_)) })
             if ($new.Count -gt 1) { return }
             if (-not $new.Count) { if ($hit) { return }; continue }
             # 连续两次只看到同一个新窗口才记录。
@@ -1191,13 +1292,12 @@ function Open-AppWindow([string]$Browser, [string]$Url) {
             $identity = [GcWin]::Identity($hit, $Browser)
             if (-not $identity) { return }
             if (-not $WindowPort) { [void][GcWin]::ShowWindowAsync($hit, 3) }
-            [void][IO.Directory]::CreateDirectory($dir)
-            [IO.File]::WriteAllText($file, $identity)
+            Save-WindowRecord $file $identity
             return
         }
     } catch {
         if (-not $opened) {
-            try { Start-Process -FilePath $Browser -ArgumentList "--app=$Url", $size -ErrorAction Stop }
+            try { Start-Process -FilePath $Browser -ArgumentList $browserArgs -ErrorAction Stop }
             catch { Start-Process $Url }
         }
     } finally {
@@ -1230,12 +1330,17 @@ function Test-AuthorMode {
 function Open-Desktop([string]$url) {
     $browser = Get-Browser
     if ($browser) {
-        Open-AppWindow $browser $url
+        Open-TrackedWindow $browser $url
     } else { Start-Process $url }
 }
 
-# 启动器的后台线程只打开桌面窗口，不修改环境配置或启动容器。
-if ($WindowPort) { Open-Desktop "http://127.0.0.1:$WindowPort"; return }
+# 启动器只开窗口，不修改环境配置或启动容器。
+if ($WindowPort) {
+    $windowUrl = "http://127.0.0.1:$WindowPort"
+    if ($LauncherWindow) { Open-TrackedWindow $LauncherWindow.Browser $windowUrl; return $true }
+    Open-Desktop $windowUrl
+    return
+}
 
 # 桌面图标「GoldCage 金丝笼」：第一次启动成功后放一个，双击打开控制面板，按需启动环境。
 # 项目搬家或图标变了会自动更新，用户自己删掉后不再放回（.env 里记 DESKTOP_SHORTCUT=1）；作者自用时不放
