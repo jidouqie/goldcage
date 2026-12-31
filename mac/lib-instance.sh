@@ -860,7 +860,14 @@ auto_configure_proxy() {
       code="$(curl -s -o /dev/null -m 12 -w '%{http_code}' --socks5-hostname "127.0.0.1:${BRIDGE_PORT}" https://www.gstatic.com/generate_204 2>/dev/null || true)"
       stop_singbox_bridge
     fi
-    [ "$code" = 204 ] || { rm -f "$tmp_sb"; fail "指定的独立节点 / WireGuard 隧道无法连通外网（${RENDERED_NODE_SUMMARY}）"; }
+    if [ "$code" != 204 ]; then
+      rm -f "$tmp_sb"
+      local kind="独立节点" p80_tip=""
+      if [ -n "$wg_uri" ]; then kind="独立节点 + WireGuard 三层隧道"
+      elif [[ "$NORMALIZED_NODE_URL" =~ ^wireguard:// ]]; then kind="WireGuard 三层隧道"; fi
+      case "$RENDERED_NODE_SUMMARY" in *:80\)) p80_tip="；提示：80 端口无加密节点易被本机 TUN 代理的 HTTP 嗅探或运营商拦截，建议换用 443 TLS/Reality/HY2 节点或关闭本机 TUN 嗅探" ;; esac
+      fail "指定的${kind}无法连通外网（${RENDERED_NODE_SUMMARY}）${p80_tip}"
+    fi
     mv "$tmp_sb" "$sb"
     chmod 644 "$sb"
     set_env PROXY_MODE node

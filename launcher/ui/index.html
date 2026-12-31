@@ -1829,10 +1829,11 @@ function outletRules(outlet) {
     rules.push([$("port"), !validPort(outlet.port) && "请输入 1–65535 的端口号，或主机名:端口，例如 localhost:7890"]);
   } else {
     const pastedWg = wgUri.test(outlet.node_url) || isWgConf(outlet.node_url);
+    const wgOn = $("wgEnable").checked;
     rules.push([$("nodeUrl"), pastedWg
-      ? "此处用于填写前置节点（如 vless / hy2 / 订阅）；直接使用 WireGuard 请在上方切换为「WireGuard 三层直连」"
+      ? "直接使用 WireGuard 请在上方切换为「WireGuard 三层直连」，或在下方开启「叠加 WireGuard」后填入下方配置框"
       : !frontNodeLink.test(outlet.node_url) &&
-        "请输入有效的前置节点或订阅链接（vless、hy2、trojan、vmess、ss、tuic、socks5、http/https）"]);
+        `请输入有效的${wgOn ? "前置" : ""}节点或订阅链接（vless、hy2、trojan、vmess、ss、tuic、socks5、http/https）`]);
   }
   if ($("wgEnable").checked) {
     rules.push([$("wgUrl"), !(wgUri.test(outlet.wg_url) || isWgConf(outlet.wg_url)) &&
@@ -1872,7 +1873,7 @@ function outletFields(item) {
     </fieldset>
     <div class="stack" id="nodePane" hidden>
       <div class="field">
-        <label for="nodeUrl">前置节点链接或订阅链接</label>
+        <label for="nodeUrl" id="nodeUrlLabel">节点链接或订阅链接</label>
         <textarea class="mono" id="nodeUrl" rows="3" spellcheck="false"
           placeholder="粘贴 vless://、hy2://、trojan://、vmess://、ss://、tuic:// 节点分享链接或 https:// 订阅地址">${esc(initNodeUrl)}</textarea>
         <span id="nodeUrl-error" class="field-error" hidden></span>
@@ -1899,8 +1900,8 @@ function outletFields(item) {
       ${field("port", "混合端口或主机名:端口", item?.proxy_port || defaultPort(), 'class="mono" placeholder="7890 或 192.168.1.10:7890"', portHint)}
     </div>
     <label class="row host between" id="wgOverlayRow" ${initMode === "wg" ? "hidden" : ""}>
-      <span><strong>叠加 WireGuard 三层落地（消除五层代理延迟差）</strong><br>
-        <span class="small muted">上方节点或端口仅作第一跳前置跳板转发加密 UDP（需支持 UDP），由下方海外 WireGuard 完成第二跳三层 IP 落地。</span>
+      <span><strong>叠加 WireGuard 三层落地（可选，消除五层代理延迟差）</strong><br>
+        <span class="small muted">不开启则直接使用上方节点或端口连接；开启后上方仅作第一跳转发 UDP，由下方海外 WireGuard 完成三层落地。</span>
       </span>
       <input type="checkbox" id="wgEnable" role="switch" ${hasWgOverlay ? "checked" : ""}>
     </label>
@@ -1988,12 +1989,14 @@ function outletDialog(trigger, item = null) {
 
   function syncMode() {
     const m = uiOutletMode();
-    const showWg = m === "wg" || $("wgEnable").checked;
+    const wgOverlayOn = $("wgEnable").checked;
+    const showWg = m === "wg" || wgOverlayOn;
     $("nodePane").hidden = m !== "node";
     $("portPane").hidden = m !== "port";
     $("subscription").hidden = m !== "node" || !subscription.test(url.value.trim());
     $("wgOverlayRow").hidden = m === "wg";
     $("wgPane").hidden = !showWg;
+    $("nodeUrlLabel").textContent = wgOverlayOn ? "第一跳：前置节点链接或订阅链接" : "节点链接或订阅链接";
     $("wgUrlLabel").textContent = m === "wg"
       ? "WireGuard 三层隧道配置（[Interface]/[Peer] 或 wireguard://）"
       : "第二跳：海外 WireGuard 落地配置（[Interface]/[Peer] 或 wireguard://）";

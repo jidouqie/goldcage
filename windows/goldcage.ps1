@@ -2135,20 +2135,26 @@ function Set-OutletAuto([string]$SbPath) {
         $tmpSb = Join-Path ([IO.Path]::GetTempPath()) ("gc-sb-auto-" + [guid]::NewGuid().ToString('N') + ".json")
         if (-not (Convert-NodeUrlToSingBox $nodeIn $SubNode $tmpSb $false $wgUri)) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
-            Fail "无法解析 -Node / -Wg 指定的节点或订阅链接"
+            Fail $(if ($wgUri) { "无法解析指定的节点或叠加的 WireGuard 配置" } else { "无法解析指定的节点或订阅链接" })
         }
         if (-not (Test-SingBoxJsonSyntax $tmpSb)) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
             Fail "节点配置未通过 sing-box 校验"
         }
-        $ok = $false
-        if (Start-SingBoxBridge $tmpSb) {
-            $ok = Test-Proxy '127.0.0.1' $script:BridgePort
-            Stop-SingBoxBridge
-        }
-        if (-not $ok) {
-            Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
-            Fail "指定的独立节点 / WireGuard 隧道无法连通外网（$($script:RenderedNodeSummary)）"
+        # 先落盘保存用户填写的出口配置（避免后续连通性校验未通过时新建实例残留模板里的默认端口），
+        # 面板模式（GC_PANEL=1）下交由后续 Start-Box -> Test-AndLockRegionIp 统一探测并弹出图形化更换出口对话框（与 macOS 一致）
+        if ($env:GC_PANEL -ne '1') {
+            $ok = $false
+            if (Start-SingBoxBridge $tmpSb) {
+                $ok = Test-Proxy '127.0.0.1' $script:BridgePort
+                Stop-SingBoxBridge
+            }
+            if (-not $ok) {
+                Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
+                $kind = if ($wgUri) { '独立节点 + WireGuard 三层隧道' } elseif ($script:NormalizedNodeUrl -match '^(?i)wireguard://') { 'WireGuard 三层隧道' } else { '独立节点' }
+                $p80Tip = if ($script:RenderedNodeSummary -match ':80\)') { '；提示：80 端口无加密节点易被本机 TUN 代理的 HTTP 嗅探或运营商拦截，建议换用 443 TLS/Reality/HY2 节点或关闭本机 TUN 嗅探' } else { '' }
+                Fail "指定的${kind}无法连通外网（$($script:RenderedNodeSummary)）$p80Tip"
+            }
         }
         $dir = Split-Path -Parent $SbPath
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
@@ -2159,7 +2165,11 @@ function Set-OutletAuto([string]$SbPath) {
         Set-EnvValue 'PROXY_WG_URL' $wgUri
         Set-EnvValue 'PROXY_URL' ''
         Save-ProxyAppliedSpec
-        Write-Host "  ✓ 已自动导入并验证出口隧道：$($script:RenderedNodeSummary)" -ForegroundColor Green
+        if ($env:GC_PANEL -eq '1') {
+            Write-Host "  ✓ 已写入出口配置：$($script:RenderedNodeSummary)" -ForegroundColor Green
+        } else {
+            Write-Host "  ✓ 已自动导入并验证出口隧道：$($script:RenderedNodeSummary)" -ForegroundColor Green
+        }
         return
     }
 
@@ -2170,7 +2180,7 @@ function Set-OutletAuto([string]$SbPath) {
         elseif ($ans -match '^([A-Za-z0-9.\-]+):([0-9]{1,5})$') { $proxyHost = $Matches[1]; $port = [int]$Matches[2] }
         else { Fail "-Proxy 参数格式无效（应为端口如 7890，或 IP:端口如 192.168.1.10:7890；节点链接请用 -Node）：$Proxy" }
         if ($proxyHost -in @('localhost', '127.0.0.1')) { $proxyHost = 'host.docker.internal' }
-        if (-not (Test-Proxy $proxyHost $port)) { Fail "指定的代理 ${proxyHost}:$port 无法连通" }
+        if ($env:GC_PANEL -ne '1' -and -not (Test-Proxy $proxyHost $port)) { Fail "指定的代理 ${proxyHost}:$port 无法连通" }
     } else {
         $cands = [System.Collections.Generic.List[int]]::new()
         try {
@@ -2203,14 +2213,16 @@ function Set-OutletAuto([string]$SbPath) {
             Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
             Fail "无法生成或校验端口 + WireGuard 三层链式配置"
         }
-        $ok = $false
-        if (Start-SingBoxBridge $tmpSb) {
-            $ok = Test-Proxy '127.0.0.1' $script:BridgePort
-            Stop-SingBoxBridge
-        }
-        if (-not $ok) {
-            Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
-            Fail "经代理端口 $port 转发 WireGuard UDP 握手超时（请确认代理软件支持 SOCKS5 UDP 且海外 WG 服务端正常）"
+        if ($env:GC_PANEL -ne '1') {
+            $ok = $false
+            if (Start-SingBoxBridge $tmpSb) {
+                $ok = Test-Proxy '127.0.0.1' $script:BridgePort
+                Stop-SingBoxBridge
+            }
+            if (-not $ok) {
+                Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
+                Fail "经代理端口 $port 转发 WireGuard UDP 握手超时（请确认代理软件支持 SOCKS5 UDP 且海外 WG 服务端正常）"
+            }
         }
         Move-Item -LiteralPath $tmpSb -Destination $SbPath -Force
     } else {
@@ -2405,9 +2417,11 @@ function New-GoldCageInstance([string]$Name) {
     Set-EnvValue 'BOX_SCALE' (Get-RecommendedBoxScale)
 
     Ensure-Identity
-    Write-Host ""
-    Write-Host "【实例 $Name 的网络出口】" -ForegroundColor Cyan
-    Write-Host "  提示：多开时建议选 [2] 为每套实例分别导入不同的独立 VPN 节点链接，实现两套环境的出口 IP 100% 物理隔离。" -ForegroundColor Yellow
+    if ($env:GC_PANEL -ne '1') {
+        Write-Host ""
+        Write-Host "【实例 $Name 的网络出口】" -ForegroundColor Cyan
+        Write-Host "  提示：多开时建议选 [2] 为每套实例分别导入不同的独立 VPN 节点链接，实现两套环境的出口 IP 100% 物理隔离。" -ForegroundColor Yellow
+    }
     if ($Auto) {
         Set-OutletAuto (Join-Path $dir 'sing-box.json')
     } else {
