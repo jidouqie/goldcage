@@ -332,6 +332,85 @@ HOST_HOME="$HOME" VM_NAME=test /bin/bash bin/hostrun -d -H echo hi > hostrun.log
 [[ $rc == 1 && $(<hostrun.log) == *'-d 后面要紧跟任务名'* ]] || die "hostrun ($rc) $(<hostrun.log)"
 passed
 
+title="hostrun 只在确认 Windows 引擎过旧时重试，用户命令返回 98 时不重复执行"
+(
+  mkdir win-bin
+  export PATH="$work/win-bin:$PATH" HOST_OS=windows HOST_HOME=C:/Users/test VM_NAME=test SHARE_ROOT="$work"
+  export REPO="$src/desktop/root/opt/claude-vm-hostrun"
+  cat > win-bin/ssh <<'SH'
+#!/bin/bash
+ps=$(perl -MEncode -MMIME::Base64 -e '
+  die "encoded command\n" unless length($ARGV[0]) < 2048 && $ARGV[0] =~ /-EncodedCommand (\S+)/;
+  print decode("UTF-16LE", decode_base64($1));
+' "${!#}") || exit 97
+if [[ $ps == *'& $__f @__a'* ]]; then
+  echo command >> win.calls
+  if [ -f win.cmd ]; then
+    [[ $(<win.cmd) == "$ps" ]] || exit 97
+    [ "$SCENARIO" != retry98 ] || exit 98
+    exit 0
+  fi
+  printf '%s\n' "$ps" > win.cmd
+  [ "$SCENARIO" != normal ] || exit 0
+  exit 98
+fi
+echo probe >> win.calls
+# 探测必须使用同一段检查代码，到检查结束就退出，不调用引擎。
+[[ $1 == -n && $ps == *'exit 98 }; exit 0' && $(<win.cmd) == "${ps%exit 0}"* ]] || exit 97
+case "$SCENARIO" in
+  user98) exit 0 ;;
+  probe_error) exit 255 ;;
+  stale) exit 98 ;;
+esac
+[ -f win.batch ] || exit 98
+[ "$SCENARIO" != recheck_error ] || exit 255
+exit 0
+SH
+  cat > win-bin/sftp <<'SH'
+#!/bin/bash
+echo sftp >> win.calls
+cat > win.batch
+file=$(awk -F'"' '/^put / && $4 ~ /^\.config\/claude-vm-hostrun\/hostjob\.ps1\.tmp\./ { print $2 }' win.batch)
+cmp "$file" "$REPO/scripts/hostjob.ps1" &&
+grep -q '^rename .* "\.config/claude-vm-hostrun/hostjob\.ps1"$' win.batch && [ "$SCENARIO" != fail ]
+SH
+  printf '#!/bin/bash\necho scp >> win.calls\nexit 1\n' > win-bin/scp
+  chmod +x win-bin/*
+  win_run() {
+    export SCENARIO="$1"; shift
+    rm -f win.cmd win.calls win.batch
+    rc=0
+    /bin/bash bin/hostrun "$@" >win.out 2>win.err || rc=$?
+  }
+  win_run normal --ls
+  [[ $rc == 0 && $(<win.calls) == command ]] || die "正常调用多余探测"
+  win_run update --ls
+  [[ $rc == 0 && $(<win.calls) == $'command\nprobe\nsftp\nprobe\ncommand' ]] || die "引擎更新失败：$(<win.err)"
+  head -n 5 "$REPO/scripts/hostjob.ps1" | grep -qx '# hostjob-protocol: 2'
+  perl -e '
+    my $ps = <>;
+    die "protocol check: $ps\n" unless $ps =~ /Get-Content .*?-TotalCount 5\b/
+        && $ps =~ /hostjob-protocol: .*?\[int\]\$Matches\[1\]/
+        && $ps =~ /-lt 2\) \{ exit 98 \}.*?& \$__f/;
+  ' win.cmd
+  # -n 跳过标准输入采集，兼容没有 /proc 的 macOS。
+  win_run user98 -H -n 'exit 98'
+  [[ $rc == 98 && $(<win.calls) == $'command\nprobe' && ! -s win.err ]] || die "用户退出码 98 被误判：$(<win.err)"
+  win_run retry98 -H -n 'exit 98'
+  [[ $rc == 98 && $(<win.calls) == $'command\nprobe\nsftp\nprobe\ncommand' && ! -s win.err ]] || die "更新后未保留用户退出码 98"
+  win_run stale -H -n echo ok
+  [[ $rc != 0 && $(<win.calls) == $'command\nprobe\nsftp\nprobe' && $(<win.err) == *协议版本过低* ]] || die "重试异常：$(<win.err)"
+  win_run fail --ls
+  [[ $rc != 0 && $(<win.calls) == $'command\nprobe\nsftp\nscp' && $(<win.err) == *自动部署*失败* ]] || die "上传异常：$(<win.err)"
+  win_run probe_error --ls
+  [[ $rc == 255 && $(<win.calls) == $'command\nprobe' ]] || die "探测失败后仍部署"
+  win_run recheck_error --ls
+  [[ $rc == 255 && $(<win.calls) == $'command\nprobe\nsftp\nprobe' ]] || die "复查失败后仍执行命令"
+  win_run probe_error --heal
+  [[ $rc == 2 && $(<win.calls) == $'command\nprobe' ]] || die "heal_list 失败未返回 2"
+)
+passed
+
 title="切换互通同时保存四个空目录，原样保存不暂存设置"
 save_settings() {
   local enabled=false

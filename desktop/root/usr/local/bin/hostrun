@@ -284,7 +284,7 @@ win_upload_file() {
   scp -q -o BatchMode=yes -o ConnectTimeout=10 "$src" "${HOST_ALIAS}:${dst_rel}" >/dev/null 2>&1
 }
 
-# 若 Windows 宿主机上的 ~/.config/claude-vm-hostrun/hostjob.ps1 被误删，通过 SFTP/SCP 原子重传（避免经 SSH stdin 传大包卡死，支持多进程并发部署）
+# Windows 宿主机上的 hostjob.ps1 缺失或协议过旧时，通过 SFTP/SCP 原子重传
 deploy_win_engine() {
   local hj_src="$REPO/scripts/hostjob.ps1" hj_tmp rc=0
   [ -f "$hj_src" ] || { err "容器内找不到 ${hj_src}，请重新运行 box-hostrun-setup"; return 1; }
@@ -402,15 +402,26 @@ capture_stdin_to_file() {
   ' "$out_file"
 }
 
-# 构建调用 Windows hostjob.ps1 的短编码命令（约 300 字符，远低于 cmd.exe 8191 长度上限，且不占用标准输入）
+# 无参数时只探测引擎，正常调用也先做同一检查（cmd.exe 长度上限为 8191 字符）
 build_win_encoded() {
-  local hdr="\$ProgressPreference = 'SilentlyContinue'; \$__a = @(" idx=0 arg
-  for arg in "$@"; do
-    [ $idx -gt 0 ] && hdr="${hdr}, "
-    hdr="${hdr}'${arg//\'/\'\'}'"
-    idx=$((idx + 1))
-  done
-  hdr="${hdr}); \$__h = if (\$env:USERPROFILE) { \$env:USERPROFILE } else { \$HOME }; \$__f = Join-Path \$__h '.config\\claude-vm-hostrun\\hostjob.ps1'; if (-not (Test-Path -LiteralPath \$__f)) { exit 98 }; & \$__f @__a; exit \$LASTEXITCODE"
+  # 调用约定变更时，须在 hostrun 和 hostjob.ps1 中同步递增协议号。
+  local protocol=2
+  local hdr="\$ProgressPreference = 'SilentlyContinue'; " idx=0 arg
+  hdr+="\$__h = if (\$env:USERPROFILE) { \$env:USERPROFILE } else { \$HOME }; \$__f = Join-Path \$__h '.config\\claude-vm-hostrun\\hostjob.ps1'; "
+  hdr+="\$__v = 0; foreach (\$__line in (Get-Content -LiteralPath \$__f -TotalCount 5 -ErrorAction SilentlyContinue)) { "
+  hdr+="if (\$__line -match '^# hostjob-protocol: ([0-9]+)$') { \$__v = [int]\$Matches[1]; break } }; "
+  hdr+="if (\$__v -lt $protocol) { exit 98 }; "
+  if [ $# -eq 0 ]; then
+    hdr+="exit 0"
+  else
+    hdr+="\$__a = @("
+    for arg in "$@"; do
+      [ $idx -gt 0 ] && hdr+=", "
+      hdr+="'${arg//\'/\'\'}'"
+      idx=$((idx + 1))
+    done
+    hdr+="); & \$__f @__a; exit \$LASTEXITCODE"
+  fi
   printf '%s' "$hdr" | ps_enc
 }
 
@@ -425,20 +436,35 @@ win_ps_cmd() {
 }
 
 remote_win() {
-  local nflag="" mode=$1 enc cmd_str rc; shift
+  local nflag="" mode=$1 enc cmd_str probe rc; shift
   [ "$mode" = n ] && nflag="-n"
   enc=$(build_win_encoded "$@")
   cmd_str=$(win_ps_cmd "$enc")
   # shellcheck disable=SC2029,SC2086
   ssh $nflag "$HOST_ALIAS" "$cmd_str"
   rc=$?
-  if [ $rc -eq 98 ]; then
-    deploy_win_engine || return 98
-    # shellcheck disable=SC2029,SC2086
-    ssh $nflag "$HOST_ALIAS" "$cmd_str"
-    rc=$?
+  [ $rc -eq 98 ] || return $rc
+
+  # 用户命令也可能返回 98。只有单独探测确认引擎缺失或过旧时才部署并重试。
+  probe=$(win_ps_cmd "$(build_win_encoded)")
+  ssh -n "$HOST_ALIAS" "$probe"
+  rc=$?
+  [ $rc -eq 0 ] && return 98
+  [ $rc -eq 98 ] || return $rc
+
+  if ! deploy_win_engine; then
+    err "自动部署 Windows 宿主机引擎 hostjob.ps1 失败，请检查 SFTP/SCP 权限并重新运行 box-hostrun-setup"
+    exit 1
   fi
-  return $rc
+  ssh -n "$HOST_ALIAS" "$probe"
+  rc=$?
+  if [ $rc -eq 98 ]; then
+    err "重新部署后 Windows 宿主机引擎 hostjob.ps1 仍缺失或协议版本过低，请重新运行 box-hostrun-setup"
+    exit 1
+  fi
+  [ $rc -eq 0 ] || return $rc
+  # shellcheck disable=SC2029,SC2086
+  ssh $nflag "$HOST_ALIAS" "$cmd_str"
 }
 
 # remote <n|i> 动作 参数…   n = 不读本地标准输入；i = 把本地标准输入转给宿主机
@@ -672,7 +698,7 @@ warn_local() {
 host_has_cmd() {
   local n=$1
   if [ "$HOST_OS" = "windows" ]; then
-    remote_win n has_cmd - "$(b64 "$n")" >/dev/null 2>&1
+    remote_win n has_cmd - "$(b64 "$n")" >/dev/null
   else
     # shellcheck disable=SC2029
     ssh -n "$HOST_ALIAS" "command -v $(q "$n") >/dev/null 2>&1"
@@ -754,10 +780,12 @@ manifest_del() {
 }
 manifest_cat() {
   if [ "$HOST_OS" = "windows" ]; then
-    remote_win n manifest_cat | LC_ALL=C tr -d '\r'
-    return "${PIPESTATUS[0]}"
+    remote n manifest_cat
+  elif [ "${1:-}" = quiet ]; then
+    manifest_run "cat \"\$f\"" 2>/dev/null
+  else
+    manifest_run "cat \"\$f\""
   fi
-  manifest_run "cat \"\$f\""
 }
 
 # ---------- 自动修复共享目录 ----------
@@ -792,7 +820,7 @@ heal() {
   hostdirs=$(printf '%s' "$hostdirs" | sort -u)
   [ -n "$hostdirs" ] || return 0
   if [ "$HOST_OS" = "windows" ]; then
-    list=$(remote_win n heal_list - "$(b64 "$hostdirs")" 2>/dev/null | LC_ALL=C tr -d '\r') || return 2
+    list=$(remote n heal_list - "$(b64 "$hostdirs")") || return 2
   else
     list=$(printf '%s\n' "$hostdirs" | ssh -o BatchMode=yes "$HOST_ALIAS" 'while IFS= read -r d; do [ -d "$d" ] || continue; echo "D $d"; find "$d" -mindepth 1 -maxdepth 1 \( -type d -o -type f -o -type l \) ! -name .Trash 2>/dev/null | head -n 500 | sed "s|^.*/|N |"; done' 2>/dev/null) || return 2
   fi
@@ -823,7 +851,7 @@ EOF
   [ -n "$missing" ] || return 0
   parents=$(printf '%s' "$parents" | sort -u)
   if [ "$HOST_OS" = "windows" ]; then
-    remote_win n heal_touch - "$(b64 "$parents")" >/dev/null 2>&1 || return 2
+    remote_win n heal_touch - "$(b64 "$parents")" >/dev/null || return 2
   else
     printf '%s\n' "$parents" | ssh -o BatchMode=yes "$HOST_ALIAS" 'ds=""; while IFS= read -r d; do t="$d/.hostrun-refresh-$$"; mkdir "$t" 2>/dev/null && ds="$ds$t
 "; done; sleep 1; printf "%s" "$ds" | while IFS= read -r t; do rmdir "$t" 2>/dev/null; done' >/dev/null 2>&1 || return 2
@@ -942,7 +970,7 @@ case "${1:-}" in
       if [ -L "$p" ]; then case "$(readlink "$p")" in /*) p=$(readlink "$p") ;; esac; fi
       if ! hp=$(map_prefix "$p") && ! hp=$(to_host "$p"); then err "这个路径不在共享目录里：$a"; rc=1; continue; fi
       if [ "$HOST_OS" = "windows" ]; then
-        st=$(remote_win n refresh_one - "$(b64 "$hp")" 2>/dev/null | LC_ALL=C tr -d '\r' | head -n 1)
+        st=$(remote n refresh_one - "$(b64 "$hp")") || { rc=1; continue; }
       else
         # shellcheck disable=SC2029
         st=$(ssh -n "$HOST_ALIAS" "p=$(q "$hp"); [ -e \"\$p\" ] && echo exists || echo missing; while [ ! -d \"\$p\" ] && [ \"\$p\" != / ]; do p=\$(dirname \"\$p\"); done; for d in \"\$p\" \"\$(dirname \"\$p\")\"; do t=\"\$d/.hostrun-refresh-\$\$\"; mkdir \"\$t\" 2>/dev/null && sleep 1 && rmdir \"\$t\"; done")
@@ -985,7 +1013,7 @@ case "${1:-}" in
       if [ -f "$target" ] && is_shim "$target"; then
         rm -f -- "$target" && echo "已删除转发命令：${n}（也从清单里去掉了，其他实例上已经建好的不受影响）"
         manifest_del shim "$n"
-      elif grep -qx "shim $n" <<<"$(manifest_cat 2>/dev/null)"; then
+      elif grep -qx "shim $n" <<<"$(manifest_cat quiet)"; then
         manifest_del shim "$n" && echo "已从清单里去掉：${n}（当前容器里本来就没有这个转发命令）"
       else
         err "没有名为 $n 的转发命令"; rc=1
@@ -1025,7 +1053,7 @@ case "${1:-}" in
       if [ -L "$dest" ]; then
         rm -f -- "$dest" && echo "已取消链接：${n}（宿主机上的文件还在；也从清单里去掉了）"
         manifest_del skill "$n"
-      elif grep -q "^skill $n\( \|\$\)" <<<"$(manifest_cat 2>/dev/null)"; then
+      elif grep -q "^skill $n\( \|\$\)" <<<"$(manifest_cat quiet)"; then
         manifest_del skill "$n" && echo "已从清单里去掉：${n}（当前容器里本来就没有它的链接）"
       else
         err "$n 不是链接进来的 skill"; rc=1
@@ -1163,7 +1191,11 @@ SSH_PID=""
 on_int() {
   trap - INT
   [ -n "$SSH_PID" ] && kill "$SSH_PID" 2>/dev/null
-  remote n kill "$name" >/dev/null 2>&1
+  if [ "$HOST_OS" = "windows" ]; then
+    remote n kill "$name" >/dev/null
+  else
+    remote n kill "$name" >/dev/null 2>&1
+  fi
   exit 130
 }
 on_term() {
@@ -1194,18 +1226,9 @@ if [ "$HOST_OS" = "windows" ]; then
     fi
     rm -f "$stdin_tmp"
   fi
-  enc_fg=$(build_win_encoded run "$name" fg "$(b64 "$hdir")" "$(b64 "$cmd")" "$(b64 "$VM_NAME")" "$win_stdin_arg")
-  fg_cmd_str=$(win_ps_cmd "$enc_fg")
-  # shellcheck disable=SC2029,SC2086
-  ( set -o pipefail; ssh -n "$HOST_ALIAS" "$fg_cmd_str" | LC_ALL=C tr -d '\r' ) &
+  remote n run "$name" fg "$(b64 "$hdir")" "$(b64 "$cmd")" "$(b64 "$VM_NAME")" "$win_stdin_arg" &
   SSH_PID=$!
   wait "$SSH_PID"; rc=$?
-  if [ $rc -eq 98 ] && deploy_win_engine; then
-    # shellcheck disable=SC2029,SC2086
-    ( set -o pipefail; ssh -n "$HOST_ALIAS" "$fg_cmd_str" | LC_ALL=C tr -d '\r' ) &
-    SSH_PID=$!
-    wait "$SSH_PID"; rc=$?
-  fi
 else
   # shellcheck disable=SC2029,SC2086
   ssh $nflag "$HOST_ALIAS" "exec zsh -c \"\$(printf %s $REMOTE_B64 | base64 --decode)\" hostjob run $name fg $(b64 "$hdir") $(b64 "$cmd") $(b64 "$VM_NAME")" <&0 &
