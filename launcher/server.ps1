@@ -1187,6 +1187,19 @@ function Get-LauncherState {
         $pport = if ($em['PROXY_PORT']) { $em['PROXY_PORT'] } elseif ($baseProto -eq 'socks' -and $obEp -match '(?:^|经\s*)127\.0\.0\.1:(\d+)') { $Matches[1] } elseif ($prefix -eq 'goldcage-author') { '3066' } else { '7890' }
         $nurl  = [string]$em['PROXY_NODE_URL']
         $wgurl = [string]$em['PROXY_WG_URL']
+        if ($pmode -ne 'custom' -and $em.ContainsKey('PROXY_MODE') -and -not $wgurl) {
+            if ($obProto -match '^(?i)wireguard\+(.+)$') {
+                $obProto = $Matches[1]
+                if ($obEp -match '\(经\s*([^)]+)\)') { $obEp = $Matches[1] }
+            } elseif ($pmode -eq 'port' -and $obProto -ne 'socks') {
+                $obProto = 'socks'
+                $obEp = if ($pport -match ':') { $pport } else { "127.0.0.1:$pport" }
+            } elseif ($pmode -eq 'node' -and $obProto -eq 'wireguard' -and $nurl -notmatch '^(?i)(wireguard|wg)://' -and $nurl -notmatch '(?i)\[Interface\]') {
+                $obProto = if ($nurl -match '^([A-Za-z0-9+.\-]+)://' -and $Matches[1] -notmatch '^(?i)https?$') { $Matches[1].ToLowerInvariant() } else { 'node' }
+                $obEp = ''
+            }
+        }
+        $wgOn = if ($pmode -ne 'custom' -and $em.ContainsKey('PROXY_MODE')) { [bool]$wgurl } else { ([bool]$wgurl -or ($obProto -match '\+')) }
         $nlabel = ''
         foreach ($candUrl in @($wgurl, $nurl)) {
             if ($candUrl -match '#(.+)$') {
@@ -1218,7 +1231,7 @@ function Get-LauncherState {
             proxy_sub_node        = [string]$em['PROXY_SUB_NODE']
             proxy_wg_url          = $wgurl
             proxy_wg_url_masked   = (Mask-NodeUrl $wgurl)
-            wg_enabled            = ([bool]$wgurl -or ($obProto -match '\+'))
+            wg_enabled            = $wgOn
             outlet_proto          = $(if ($obProto) { $obProto } elseif ($pmode -eq 'port') { 'socks5' } else { 'node' })
             outlet_endpoint       = $obEp
             outlet_label          = $nlabel
@@ -1265,10 +1278,14 @@ function Get-LauncherState {
 
 # 某套环境的桌面容器是否在运行（默认环境含改名前的 claudebox 项目）
 function Test-DesktopRunning([string]$Name) {
-    $projects = if ($Name -eq 'default') { @((Get-ProjectPrefix), 'claudebox') } else { @("$(Get-ProjectPrefix)-$Name") }
-    foreach ($pj in $projects) {
-        if (docker ps -q --filter "label=com.docker.compose.project=$pj" --filter 'label=com.docker.compose.service=desktop' 2>$null) { return $true }
-    }
+    try {
+        Update-DockerPath
+        if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { return $false }
+        $projects = if ($Name -eq 'default') { @((Get-ProjectPrefix), 'claudebox') } else { @("$(Get-ProjectPrefix)-$Name") }
+        foreach ($pj in $projects) {
+            if (docker ps -q --filter "label=com.docker.compose.project=$pj" --filter 'label=com.docker.compose.service=desktop' 2>$null) { return $true }
+        }
+    } catch { }
     return $false
 }
 
@@ -1893,7 +1910,7 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                 }
                 if ($jb.display_name) { Write-EnvKey $ef 'BOX_DISPLAY_NAME' ([string]$jb.display_name).Trim() }
                 Write-EnvKey $ef 'BOX_NOTE' ([string]$jb.note)
-                $outletOf = { $m = Read-EnvMap $ef; @('PROXY_MODE', 'PROXY_PORT', 'PROXY_NODE_URL', 'PROXY_SUB_NODE', 'PROXY_WG_URL' | ForEach-Object { [string]$m[$_] }) -join '|' }
+                $outletOf = { $m = Read-EnvMap $ef; (@('PROXY_MODE', 'PROXY_PORT', 'PROXY_NODE_URL', 'PROXY_SUB_NODE', 'PROXY_WG_URL') | ForEach-Object { [string]$m[$_] }) -join '|' }
                 $oldOutlet = & $outletOf
                 Write-EnvKey $ef 'PROXY_WG_URL' $wgNorm
                 if ($jb.mode -eq 'node') {
@@ -1902,17 +1919,40 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                     Write-EnvKey $ef 'PROXY_SUB_NODE' ([string]$jb.sub_node)
                     Write-EnvKey $ef 'PROXY_URL' ''
                 } else {
+                    $pRaw = ([string]$jb.port).Trim()
                     Write-EnvKey $ef 'PROXY_MODE' 'port'
-                    Write-EnvKey $ef 'PROXY_PORT' ([string]$jb.port)
+                    Write-EnvKey $ef 'PROXY_PORT' $pRaw
                     Write-EnvKey $ef 'PROXY_NODE_URL' ''
                     Write-EnvKey $ef 'PROXY_SUB_NODE' ''
-                    if ($wgNorm) { Write-EnvKey $ef 'PROXY_URL' '' }
+                    if ($wgNorm) {
+                        Write-EnvKey $ef 'PROXY_URL' ''
+                    } else {
+                        $ph = 'host.docker.internal'; $pp = $pRaw
+                        if ($pRaw -match '^([^:]+):(\d+)$') {
+                            $ph = $Matches[1]; $pp = $Matches[2]
+                            if ($ph -in @('127.0.0.1', 'localhost')) { $ph = 'host.docker.internal' }
+                        }
+                        Write-EnvKey $ef 'PROXY_URL' "http://${ph}:$pp"
+                    }
                 }
                 $em = Read-EnvMap $ef
                 $sbRel = if ($em['SINGBOX_CONFIG']) { $em['SINGBOX_CONFIG'] } elseif ($inst -eq 'default') { './proxy/sing-box.json' } else { "./instances/$inst/sing-box.json" }
-                $apFile = Join-Path (Split-Path -Parent (Join-Path $Root (($sbRel -replace '^\./','') -replace '/','\'))) '.proxy-applied'
+                $sbAbsUpd = Join-Path $Root (($sbRel -replace '^\./','') -replace '/','\')
+                $apFile = Join-Path (Split-Path -Parent $sbAbsUpd) '.proxy-applied'
                 Remove-Item -LiteralPath $apFile -Force -ErrorAction SilentlyContinue
-                if (Test-DesktopRunning $inst) {
+                $isRunning = Test-DesktopRunning $inst
+                # 停止状态下也立即同步重绘本地 sing-box.json（避免关闭 WG 后旧 sing-box.json 里仍残留 endpoints）
+                if (-not $isRunning) {
+                    try {
+                        $rWg = if ($wgNorm) { @('-Wg', $wgNorm) } else { @() }
+                        if ($jb.mode -ne 'node') {
+                            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode port -Port ([string]$jb.port) @rWg -Out $sbAbsUpd *> $null
+                        } elseif ($nodeVal -and $nodeVal -notmatch '^(?i)https?://.+/.+') {
+                            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $RenderScript -Mode node -Uri $nodeVal @rWg -Out $sbAbsUpd *> $null
+                        }
+                    } catch { }
+                }
+                if ($isRunning) {
                     # 运行中：立即切换。用户主动换的出口，新 IP 直接作为锁定记录（不支持的地区仍会拦下）
                     $env:GC_ACCEPT_IP = 'any'
                     $tid = Start-LauncherTask @('-File', $GoldCagePs1, '-Action', 'start', '-Instance', $inst, '-Auto')

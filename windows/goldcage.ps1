@@ -2287,7 +2287,8 @@ function Sync-OutletFromEnv {
             Fail "无法解析或校验 .env 中的 PROXY_NODE_URL / PROXY_WG_URL，请检查链接格式"
         }
         if ($script:NormalizedNodeUrl -and $script:NormalizedNodeUrl -ne $nodeVal) { Set-EnvValue 'PROXY_NODE_URL' $script:NormalizedNodeUrl }
-        Move-Item -LiteralPath $tmpSb -Destination $sb -Force
+        [IO.File]::Copy($tmpSb, $sb, $true)
+        Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
         Set-EnvValue 'PROXY_URL' ''
         Save-ProxyAppliedSpec
         Write-Host "  ↻ 已根据 .env 自动更新 sing-box 节点配置：$($script:RenderedNodeSummary)" -ForegroundColor Cyan
@@ -2300,7 +2301,8 @@ function Sync-OutletFromEnv {
                 Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
                 Fail ".env 中 PROXY_PORT / PROXY_WG_URL 链式配置无效"
             }
-            Move-Item -LiteralPath $tmpSb -Destination $sb -Force
+            [IO.File]::Copy($tmpSb, $sb, $true)
+            Remove-Item -LiteralPath $tmpSb -Force -ErrorAction SilentlyContinue
             Set-EnvValue 'PROXY_URL' ''
             Save-ProxyAppliedSpec
             Write-Host "  ↻ 已根据 .env 自动更新端口 + WireGuard 三层配置：$($script:RenderedNodeSummary)" -ForegroundColor Cyan
@@ -2318,8 +2320,12 @@ function Sync-OutletFromEnv {
         }
     }
 
-    if (Invoke-Compose ps -q net 2>$null) {
-        Invoke-Compose up -d --force-recreate net *> $null
+    $netCid = (Invoke-Compose ps -q net 2>$null)
+    if ($netCid) {
+        docker kill -s HUP $netCid *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-Compose up -d --force-recreate net *> $null
+        }
         Test-NetKillSwitch
     }
 }

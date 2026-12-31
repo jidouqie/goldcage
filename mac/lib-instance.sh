@@ -998,7 +998,8 @@ sync_outlet_from_env() {
     docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1 \
       || { rm -f "$tmp_sb"; fail ".env 中生成的配置未通过 sing-box 校验"; }
     mkdir -p "$(dirname "$sb")"
-    mv "$tmp_sb" "$sb"
+    cat "$tmp_sb" > "$sb"
+    rm -f "$tmp_sb"
     chmod 644 "$sb"
     set_env PROXY_URL ""
     record_proxy_applied
@@ -1012,7 +1013,8 @@ sync_outlet_from_env() {
         || { rm -f "$tmp_sb"; fail ".env 中 PROXY_PORT / PROXY_WG_URL 配置无效"; }
       docker run --rm -i ghcr.io/sagernet/sing-box:latest check -c /dev/stdin <"$tmp_sb" >/dev/null 2>&1 \
         || { rm -f "$tmp_sb"; fail ".env 中生成的 WireGuard 链式配置未通过 sing-box 校验"; }
-      mv "$tmp_sb" "$sb"
+      cat "$tmp_sb" > "$sb"
+      rm -f "$tmp_sb"
       chmod 644 "$sb"
       set_env PROXY_URL ""
       record_proxy_applied
@@ -1028,8 +1030,13 @@ sync_outlet_from_env() {
     fi
   fi
 
-  if [ -n "$(dc ps -q net 2>/dev/null)" ]; then
-    dc up -d --force-recreate net >/dev/null 2>&1 || fail "重启透明网关容器失败"
+  local net_cid
+  net_cid="$(dc ps -q net 2>/dev/null || true)"
+  if [ -n "$net_cid" ]; then
+    # 原地写文件保持挂载 inode 不变后优先发 HUP 热加载（不拆毁 desktop 共用的网络命名空间）
+    if ! docker kill -s HUP "$net_cid" >/dev/null 2>&1; then
+      dc up -d --force-recreate net >/dev/null 2>&1 || fail "重启透明网关容器失败"
+    fi
     verify_net_killswitch
   fi
 }

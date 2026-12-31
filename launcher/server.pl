@@ -501,6 +501,22 @@ sub build_instance_record {
 
     my $node_url = $env->{PROXY_NODE_URL} // '';
     my $wg_url   = $env->{PROXY_WG_URL} // '';
+    if ($pmode ne 'custom' && exists $env->{PROXY_MODE} && !length($wg_url)) {
+        if (($ob_proto // '') =~ /^wireguard\+(.+)$/i) {
+            $ob_proto = $1;
+            $ob_ep = $1 if ($ob_ep // '') =~ /\(经\s*([^)]+)\)/;
+        } elsif ($pmode eq 'port' && ($ob_proto // '') ne 'socks') {
+            $ob_proto = 'socks';
+            $ob_ep = ($pport =~ /:/) ? $pport : "127.0.0.1:$pport";
+        } elsif ($pmode eq 'node' && ($ob_proto // '') eq 'wireguard'
+                 && $node_url !~ /^(?:wireguard|wg):\/\//i && $node_url !~ /\[Interface\]/i) {
+            $ob_proto = ($node_url =~ /^([a-z0-9+.-]+):\/\//i && lc($1) !~ /^https?$/) ? lc($1) : 'node';
+            $ob_ep = '';
+        }
+    }
+    my $wg_on = ($pmode ne 'custom' && exists $env->{PROXY_MODE})
+        ? (length($wg_url) ? 1 : 0)
+        : ((length($wg_url) || ($ob_proto // '') =~ /\+/) ? 1 : 0);
     my $node_label = '';
     for my $u ($wg_url, $node_url) {
         if ($u =~ /#(.+)$/) {
@@ -567,7 +583,7 @@ sub build_instance_record {
         proxy_sub_node        => ($env->{PROXY_SUB_NODE} // ''),
         proxy_wg_url          => $wg_url,
         proxy_wg_url_masked   => mask_node_url($wg_url),
-        wg_enabled            => ((length($wg_url) || ($ob_proto // '') =~ /\+/) ? JSON::PP::true : JSON::PP::false),
+        wg_enabled            => ($wg_on ? JSON::PP::true : JSON::PP::false),
         outlet_proto          => ($ob_proto || ($pmode eq 'port' ? 'socks5' : 'node')),
         outlet_endpoint       => $ob_ep,
         outlet_label          => $node_label,

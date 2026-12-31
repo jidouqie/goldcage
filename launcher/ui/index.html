@@ -1833,7 +1833,7 @@ function outletRules(outlet) {
     rules.push([$("nodeUrl"), pastedWg
       ? "直接使用 WireGuard 请在上方切换为「WireGuard 三层直连」，或在下方开启「叠加 WireGuard」后填入下方配置框"
       : !frontNodeLink.test(outlet.node_url) &&
-        `请输入有效的${wgOn ? "前置" : ""}节点或订阅链接（vless、hy2、trojan、vmess、ss、tuic、socks5、http/https）`]);
+        `请输入有效的${wgOn ? "前置" : ""}节点或订阅链接（暂时只支持 hy2:// / hysteria2:// 节点或含 HY2 的 https:// 订阅）`]);
   }
   if ($("wgEnable").checked) {
     rules.push([$("wgUrl"), !(wgUri.test(outlet.wg_url) || isWgConf(outlet.wg_url)) &&
@@ -1859,7 +1859,7 @@ function outletFields(item) {
       <div class="trio form-row">
         <label class="choice">
           <input type="radio" name="mode" value="node" id="nodeMode" ${initMode === "node" ? "checked" : ""}>
-          <span><strong>独立节点或订阅</strong><span class="small muted">直连 VLESS / HY2 等节点或订阅</span></span>
+          <span><strong>独立节点或订阅</strong><span class="small muted">暂时只支持 HY2（Hysteria2）协议</span></span>
         </label>
         <label class="choice">
           <input type="radio" name="mode" value="port" id="portMode" ${initMode === "port" ? "checked" : ""}>
@@ -1873,9 +1873,10 @@ function outletFields(item) {
     </fieldset>
     <div class="stack" id="nodePane" hidden>
       <div class="field">
-        <label for="nodeUrl" id="nodeUrlLabel">节点链接或订阅链接</label>
-        <textarea class="mono" id="nodeUrl" rows="3" spellcheck="false"
-          placeholder="粘贴 vless://、hy2://、trojan://、vmess://、ss://、tuic:// 节点分享链接或 https:// 订阅地址">${esc(initNodeUrl)}</textarea>
+        <label for="nodeUrl" id="nodeUrlLabel">节点链接或订阅链接（暂时只支持 HY2 协议）</label>
+        <textarea class="mono" id="nodeUrl" rows="3" spellcheck="false" aria-describedby="nodeUrl-hint"
+          placeholder="粘贴 hy2://（或 hysteria2://）节点分享链接，或含 HY2 节点的 https:// 订阅地址">${esc(initNodeUrl)}</textarea>
+        <span id="nodeUrl-hint" class="small muted">独立节点与订阅连接目前暂时只支持 HY2（Hysteria2）协议。</span>
         <span id="nodeUrl-error" class="field-error" hidden></span>
       </div>
       <div id="subscription" class="stack" hidden>
@@ -1930,7 +1931,9 @@ function outletFields(item) {
 }
 
 function renderNodes(nodes, stored) {
-  const selected = nodes.find(node => String(node.index) === String(stored)) || nodes[0];
+  const selected = nodes.find(node => String(node.index) === String(stored))
+    || nodes.find(node => /^hy/i.test(String(node.proto || "")))
+    || nodes[0];
   $("subNode").value = String(selected.index);
   $("manual").hidden = true;
   $("parsed").hidden = false;
@@ -1996,7 +1999,9 @@ function outletDialog(trigger, item = null) {
     $("subscription").hidden = m !== "node" || !subscription.test(url.value.trim());
     $("wgOverlayRow").hidden = m === "wg";
     $("wgPane").hidden = !showWg;
-    $("nodeUrlLabel").textContent = wgOverlayOn ? "第一跳：前置节点链接或订阅链接" : "节点链接或订阅链接";
+    $("nodeUrlLabel").textContent = wgOverlayOn
+      ? "第一跳：前置节点链接或订阅链接（暂时只支持 HY2 协议）"
+      : "节点链接或订阅链接（暂时只支持 HY2 协议）";
     $("wgUrlLabel").textContent = m === "wg"
       ? "WireGuard 三层隧道配置（[Interface]/[Peer] 或 wireguard://）"
       : "第二跳：海外 WireGuard 落地配置（[Interface]/[Peer] 或 wireguard://）";
