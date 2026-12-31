@@ -150,7 +150,7 @@
 - **自动建立（免手工拷公钥）**：
   - **容器侧**：`box-hostrun-setup --print-pubkey` 在 `/config/.ssh` 生成每套实例独立的 Ed25519 密钥。
   - **macOS 宿主机侧**：`mac/lib-instance.sh`（及 `mac/hostrun.command`）检测本机 22 端口（未开时自动拉起系统设置共享面板并轮询等待），将公钥幂等写入 `~/.ssh/authorized_keys`，再调用容器内 `box-hostrun-setup` 通过 SSH 执行 `setup-host.sh`：安装 `tmux`、在 `~/.zshenv` 保存交互登录 `zsh` 的 `PATH` 与环境变量快照、创建 `~/.cache/vmjobs`，并默认启用 `--keychain on`（安装桌面会话 LaunchAgent `com.claude-vm-hostrun.tmux`，使任务能读取 macOS 钥匙串）。
-  - **Windows 宿主机侧**：`windows/goldcage.ps1`（及 `windows\hostrun.bat`）在首次发现免密未通时通过一次 UAC 提权，自动启用并启动 Windows 自带 `OpenSSH.Server`（`sshd`）、放行防火墙 TCP 22 端口、同时写入 `%USERPROFILE%\.ssh\authorized_keys` 与管理员组专用的 `C:\ProgramData\ssh\administrators_authorized_keys`（用语言无关的系统 SID `*S-1-5-18` 与 `*S-1-5-32-544` 锁定严格 ACL）。随后 `box-hostrun-setup` 自动识别宿主机为 Windows，部署 `setup-host.ps1` 与 `~/.config/claude-vm-hostrun/hostjob.ps1`，采集 CPU / 内存 / 独显型号并回传。
+  - **Windows 宿主机侧**：`windows/goldcage.ps1`（及 `windows\hostrun.bat`）在首次发现免密未通时通过一次 UAC 提权，自动启用并启动 Windows 自带 `OpenSSH.Server`（`sshd`），同时写入 `%USERPROFILE%\.ssh\authorized_keys` 与管理员组专用的 `C:\ProgramData\ssh\administrators_authorized_keys`（用语言无关的系统 SID `*S-1-5-18` 与 `*S-1-5-32-544` 锁定严格 ACL）。GoldCage 的防火墙规则只允许本机和 Docker 网络连接 TCP 22 端口。随后 `box-hostrun-setup` 自动识别宿主机为 Windows，部署 `setup-host.ps1` 与 `~/.config/claude-vm-hostrun/hostjob.ps1`，采集 CPU / 内存 / 独显型号并回传。
 - **跨平台执行与防断线守护**：
   - **路径自动换算**：`hostrun <命令>` 自动将容器当前工作目录（及 `--shim` 转发命令中的共享路径参数）换算为宿主机路径，同时支持 UNIX 路径（`/Users/...`）和 Windows 盘符路径（`C:/...`、`D:/...`，大小写不敏感与正反斜杠自动归一）。`box-hostrun-setup` 也能直接从 `/proc/self/mountinfo` 识别 macOS `virtiofs`（`/run/host_mark/*`）和 Windows WSL 2 `drvfs`（`/run/desktop/mnt/host/<盘符>`）挂载源，并自动过滤 `scratch-*` 空占位卷。
   - **macOS / Linux 守护**：任务在宿主机独立的 tmux 服务（`tmux -L vmjobs`）中运行。

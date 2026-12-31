@@ -78,7 +78,7 @@
      # 方式 2（零本机 VPN 依赖 / 多开独立 IP）：直接导入独立 VPN 节点或订阅链接
      powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\goldcage.ps1 -Action start -Auto -Node "<vless://或hy2://或https://订阅链接>"
      ```
-     *（注：首次开启 Windows 自带 `OpenSSH.Server` 时系统会弹出一次 UAC 管理员确认框，提醒用户点「是」即可自动接通 `hostrun`。）*
+     *（注：首次开启 Windows 自带 `OpenSSH.Server` 时系统会弹出一次 UAC 管理员确认框，提醒用户点「是」即可自动接通 `hostrun`。GoldCage 的防火墙规则只允许本机和 Docker 网络连接 22 端口。）*
    - **异常阻断处理**：若脚本输出 `🚨 严重警告：检测到当前代理出口 IP 属于 Claude 官方不受支持的地区`（如 `CN`、`HK`、`MO`、`RU` 等）并退出，**严禁绕过检查**，请立即告知用户更换受支持地区节点（美国、新加坡、英国、日本、欧盟等）或开启本机代理全局模式后再重跑。
 3. **运行自检并向用户交付结果**：
    - 部署成功后执行一次完整自检：脚本最后会打印「自检命令」，原样执行即可（默认环境是 `docker compose exec -T -u root desktop /usr/local/bin/box-check`）。

@@ -896,18 +896,19 @@ function Revoke-Hostrun {
 # 自动启用 Windows OpenSSH Server、配置防火墙与 administrators_authorized_keys 权限，并在容器内跑通 box-hostrun-setup
 function Ensure-Hostrun([bool]$Force) {
     $hr = Get-EnvValue 'HOSTRUN_ENABLED'
-    if ($hr -eq '0' -and -not $Force) {
+    if ($hr -eq '0') {
         try { Revoke-Hostrun }
         catch { Write-Host '  ! 未能收回宿主机互通授权，请检查 SSH 密钥后重试' -ForegroundColor Yellow }
         return
     }
 
-    # 快速检查：已经打通时直接跳过，不弹 UAC
+    # 快速检查：已打通时只检查旧防火墙规则
     if (-not $Force -and (Test-PortLocal 22)) {
         Invoke-Compose exec -T -u abc desktop test -f /config/.config/claude-vm-hostrun/env *> $null
         if ($LASTEXITCODE -eq 0) {
             Invoke-Compose exec -T -u abc desktop ssh -n -o BatchMode=yes -o ConnectTimeout=3 host "echo ok" *> $null
             if ($LASTEXITCODE -eq 0) {
+                [void](Invoke-HostrunElevation $Force)
                 Write-Host "  ✓ 宿主机 SSH 互通（hostrun）已就绪" -ForegroundColor Green
                 return
             }
@@ -941,28 +942,197 @@ function Ensure-Hostrun([bool]$Force) {
         if ($LASTEXITCODE -ne 0) { $needElev = $true }
     }
 
-    if ($needElev -and $Action -eq 'rebuild' -and $env:GC_PANEL -eq '1') {
-        # 重建是无人值守的任务，不能卡在管理员授权框等用户选择。
-        Write-Host '  宿主机互通需要管理员授权，请稍后双击 windows\hostrun.bat 修复。' -ForegroundColor Yellow
-        return
-    }
     if ($needElev) {
-        $statusFile = Join-Path $env:TEMP "goldcage-sshd-status-$PID.txt"
-        $elevScript = Join-Path $env:TEMP "goldcage-sshd-setup-$PID.ps1"
-        Remove-Item -LiteralPath $statusFile, $elevScript -Force -ErrorAction SilentlyContinue
-        $qPub = $pub.Replace("'", "''")
-        $qStatus = $statusFile.Replace("'", "''")
+        if (-not (Invoke-HostrunElevation $Force $pub)) { return }
+    } else {
+        [void](Invoke-HostrunElevation $Force)
+    }
 
-        $elevCode = @"
-`$ErrorActionPreference = 'Continue'
-`$utf8NoBom = New-Object Text.UTF8Encoding(`$false)
-`$pubKey = '$qPub'
-`$stFile = '$qStatus'
+    $mapArgs = @()
+    $d = Get-EnvValue 'SKILLS_DIR';    if ($d) { $mapArgs += @('--map', "/skills=$d") }
+    $d = Get-EnvValue 'DESKTOP_DIR';   if ($d) { $mapArgs += @('--map', "/workspace/Desktop=$d") }
+    $d = Get-EnvValue 'DOWNLOADS_DIR'; if ($d) { $mapArgs += @('--map', "/workspace/Downloads=$d") }
+    $d = Get-EnvValue 'CODE_DIR';      if ($d) { $mapArgs += @('--map', "/workspace/code=$d") }
 
-function Write-St([string]`$s) { [IO.File]::WriteAllText(`$stFile, `$s, `$utf8NoBom) }
+    Invoke-Compose exec -T -u abc desktop /usr/local/bin/box-hostrun-setup --host-user $env:USERNAME @mapArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  ! hostrun 容器侧自检未通过，可根据上方提示排查后双击 windows\hostrun.bat 重试" -ForegroundColor Yellow
+    }
+}
 
-try {
-    `$svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+# 只比较 IPv4 地址范围。Windows 可能把同一段地址显示成前缀、点分掩码或起止地址。
+function Get-GoldCageSshAddresses {
+    '127.0.0.1', '172.16.0.0/12', '192.168.65.0/24'
+}
+
+function Get-SshAddressScope {
+    param([string[]]$RemoteAddress)
+    function Get-IPv4Number([string]$Ip) {
+        if ($Ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { throw 'IPv4' }
+        $n = 0L
+        foreach ($part in $Ip.Split('.')) { $n = $n * 256 + [byte]$part }
+        return $n
+    }
+    function Get-Range([string]$Address) {
+        $parts = $Address.Trim() -split '[-/]', 2
+        $first = Get-IPv4Number $parts[0]
+        $last = $first
+        if ($Address.Contains('/')) {
+            if ($parts[1] -match '^\d{1,2}$' -and [int]$parts[1] -le 32) {
+                $mask = (1L -shl (32 - [int]$parts[1])) - 1
+            } else {
+                $mask = 4294967295L - (Get-IPv4Number $parts[1])
+                if (($mask -band ($mask + 1)) -ne 0) { throw 'mask' }
+            }
+            $first = $first -band (-bnot $mask)
+            $last = $first + $mask
+        } elseif ($parts.Count -eq 2) {
+            $last = Get-IPv4Number $parts[1]
+            if ($last -lt $first) { throw 'range' }
+        }
+        return [pscustomobject]@{ First = $first; Last = $last }
+    }
+
+    if (-not $RemoteAddress) { return 'Wide' }
+    $allowed = @(foreach ($item in (Get-GoldCageSshAddresses)) { Get-Range $item })
+    $seen = @{}
+    foreach ($item in $RemoteAddress) {
+        try { $range = Get-Range $item } catch { return 'Wide' }
+        $inside = $false
+        foreach ($net in $allowed) {
+            if ($range.First -ge $net.First -and $range.Last -le $net.Last) {
+                $inside = $true
+                if ($range.First -eq $net.First -and $range.Last -eq $net.Last) { $seen[$net.First] = $true }
+                break
+            }
+        }
+        if (-not $inside) { return 'Wide' }
+    }
+    if ($seen.Count -eq $allowed.Count -and $RemoteAddress.Count -eq $allowed.Count) { return 'Exact' }
+    return 'Narrow'
+}
+
+function Get-SshRuleInfo {
+    param([string]$Name)
+    try { $rule = Get-NetFirewallRule -Name $Name -ErrorAction Stop }
+    catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return }
+        throw
+    }
+    if ($null -eq $rule) { return }
+    $port = $rule | Get-NetFirewallPortFilter -ErrorAction Stop
+    $addr = $rule | Get-NetFirewallAddressFilter -ErrorAction Stop
+    if ($null -eq $port -or $null -eq $addr) { throw "无法读取防火墙规则 $Name 的端口或地址" }
+    [pscustomobject]@{
+        Name = $Name
+        Enabled = [string]$rule.Enabled -eq 'True'
+        InboundAllow = [string]$rule.Direction -eq 'Inbound' -and [string]$rule.Action -eq 'Allow'
+        Protocol = [string]$port.Protocol
+        LocalPort = @($port.LocalPort)
+        RemoteAddress = @($addr.RemoteAddress)
+    }
+}
+
+function Test-SshRuleWide($Rule) {
+    return ($null -ne $Rule -and $Rule.Enabled -and $Rule.InboundAllow -and
+        (Get-SshAddressScope $Rule.RemoteAddress) -eq 'Wide')
+}
+
+# 系统规则可能是用户自己开的。只有确实向所有地址开放 TCP 22 时才询问。
+function Test-OpenSshRulePublic {
+    param($Rule)
+    if ($null -eq $Rule -or -not $Rule.Enabled -or -not $Rule.InboundAllow -or
+        $Rule.Protocol -notin @('TCP','6','Any','256')) { return $false }
+    if (-not ($Rule.RemoteAddress -match '^(Any|\*|0\.0\.0\.0/(0|0\.0\.0\.0)|0\.0\.0\.0-255\.255\.255\.255|::/0)$')) { return $false }
+    foreach ($p in $Rule.LocalPort) {
+        if ($p -in @('Any','*','22') -or ($p -match '^(\d{1,5})-(\d{1,5})$' -and [int]$Matches[1] -le 22 -and [int]$Matches[2] -ge 22)) { return $true }
+    }
+    return $false
+}
+
+# 启动时只读注册表。远程地址和端口可重复，省略表示不限。
+function ConvertFrom-SshRuleValue([string]$Name, [string]$Value) {
+    if (-not $Value) { return }
+    $fields = $Value -split '\|'
+    $ports = @()
+    $remote = @()
+    $protocol = 'Any'
+    switch -Regex ($fields) {
+        '^Protocol=(.*)$' { $protocol = $Matches[1] }
+        '^LPort=(.*)$' { $ports += $Matches[1] }
+        '^RA(?:4|6|42|62)=(.*)$' { $remote += $Matches[1] }
+    }
+    if ($ports.Count -eq 0) { $ports = @('Any') }
+    if ($remote.Count -eq 0) { $remote = @('Any') }
+    [pscustomobject]@{
+        Name = $Name
+        Enabled = $fields -contains 'Active=TRUE'
+        InboundAllow = $fields -contains 'Dir=In' -and $fields -contains 'Action=Allow'
+        Protocol = $protocol
+        LocalPort = $ports
+        RemoteAddress = $remote
+    }
+}
+
+function Get-HostrunFirewallState([bool]$CheckSystem, [string]$Name = 'GoldCage-OpenSSH-In-TCP') {
+    $path = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules'
+    $names = @($Name)
+    if ($CheckSystem) { $names += 'OpenSSH-Server-In-TCP' }
+    foreach ($id in $names) {
+        try {
+            $value = Get-ItemPropertyValue -LiteralPath $path -Name $id -ErrorAction Stop
+            ConvertFrom-SshRuleValue $id $value
+        } catch { }
+    }
+}
+
+function Set-GoldCageSshRule {
+    param([string]$Name = 'GoldCage-OpenSSH-In-TCP', [int]$LocalPort = 22)
+    $params = @{
+        Name = $Name; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'
+        Protocol = 'TCP'; LocalPort = "$LocalPort"; RemoteAddress = @(Get-GoldCageSshAddresses)
+        ErrorAction = 'Stop'
+    }
+    if (Get-SshRuleInfo $Name) {
+        Set-NetFirewallRule @params | Out-Null
+    } else {
+        $display = if ($Name -eq 'GoldCage-OpenSSH-In-TCP') { 'GoldCage OpenSSH Server (sshd)' } else { $Name }
+        New-NetFirewallRule @params -DisplayName $display | Out-Null
+    }
+    $rule = Get-SshRuleInfo $Name
+    if ($null -eq $rule -or -not $rule.Enabled -or -not $rule.InboundAllow) { throw "防火墙规则 $Name 未启用入站放行" }
+    if ($rule.Protocol -notin @('TCP','6') -or ($rule.LocalPort -join ',') -ne "$LocalPort") { throw "防火墙规则 $Name 的端口不是 TCP $LocalPort" }
+    if ((Get-SshAddressScope $rule.RemoteAddress) -ne 'Exact') { throw "防火墙规则 $Name 的远程地址不符" }
+}
+
+function Set-HostrunFirewall {
+    param([bool]$Installed, [bool]$Tighten, [bool]$DisableSystem, [string]$SystemName = 'OpenSSH-Server-In-TCP')
+    if ($Installed -or $DisableSystem) {
+        $rule = Get-SshRuleInfo $SystemName
+        if ($null -ne $rule -and ($Installed -or (Test-OpenSshRulePublic $rule))) {
+            Disable-NetFirewallRule -Name $SystemName -ErrorAction Stop | Out-Null
+            if ((Get-SshRuleInfo $SystemName).Enabled) { throw "未能关闭 Windows 防火墙规则 $SystemName" }
+        }
+    }
+    if ($Tighten) { Set-GoldCageSshRule }
+}
+
+function New-HostrunElevatedScript {
+    param([string]$StatusFile, [string]$PublicKey, [bool]$Tighten, [bool]$DisableSystem)
+    $defs = foreach ($fn in 'Get-GoldCageSshAddresses','Get-SshAddressScope','Get-SshRuleInfo','Test-OpenSshRulePublic','Set-GoldCageSshRule','Set-HostrunFirewall') {
+        "function $fn {`n$((Get-Command $fn).Definition)`n}"
+    }
+    $qStatus = $StatusFile.Replace("'", "''")
+    $qPub = $PublicKey.Replace("'", "''")
+    $setupCode = ''
+    if ($PublicKey) {
+        $setupCode = @"
+    try { `$svc = Get-Service -Name sshd -ErrorAction Stop }
+    catch {
+        if (`$_.FullyQualifiedErrorId -notlike 'NoServiceFoundForGivenName,*') { throw }
+        `$svc = `$null
+    }
+    `$installed = `$null -eq `$svc
     if (-not `$svc) {
         Write-Host '正在安装 Windows 自带 OpenSSH Server 组件（首次需要 20-60 秒，请稍候）...' -ForegroundColor Cyan
         Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction SilentlyContinue | Out-Null
@@ -985,18 +1155,6 @@ try {
     Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop
     if (`$svc.Status -ne 'Running') { Start-Service -Name sshd -ErrorAction Stop }
 
-    # 放行防火墙 TCP 22 端口（供本机 Docker 容器连接 host.docker.internal:22）
-    `$fw = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
-    if (`$fw) {
-        Enable-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Out-Null
-    }
-    `$gcFw = Get-NetFirewallRule -Name 'GoldCage-OpenSSH-In-TCP' -ErrorAction SilentlyContinue
-    if (-not `$gcFw) {
-        New-NetFirewallRule -Name 'GoldCage-OpenSSH-In-TCP' -DisplayName 'GoldCage OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -ErrorAction SilentlyContinue | Out-Null
-    } else {
-        Enable-NetFirewallRule -Name 'GoldCage-OpenSSH-In-TCP' -ErrorAction SilentlyContinue | Out-Null
-    }
-
     # Windows 默认 sshd_config 对管理员组用户强制读取 C:\ProgramData\ssh\administrators_authorized_keys，
     # 且 ACL 必须严格仅允许 SYSTEM (*S-1-5-18) 与 Administrators (*S-1-5-32-544) 访问（用 SID 兼容所有语言系统）
     `$sshDir = Join-Path `$env:ProgramData 'ssh'
@@ -1013,7 +1171,26 @@ try {
     if (-not `$found) { `$lines.Add(`$pubKey.Trim()) }
     [IO.File]::WriteAllText(`$admAk, ((`$lines -join "`n") + "`n"), `$utf8NoBom)
     & "`$env:SystemRoot\System32\icacls.exe" `$admAk /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' *> `$null
-
+"@
+    }
+    return @"
+`$ErrorActionPreference = 'Continue'
+`$utf8NoBom = New-Object Text.UTF8Encoding(`$false)
+`$pubKey = '$qPub'
+`$stFile = '$qStatus'
+function Write-St([string]`$s) { [IO.File]::WriteAllText(`$stFile, `$s, `$utf8NoBom) }
+$($defs -join "`n")
+try {
+    `$installed = `$false
+$setupCode
+    try {
+        `$ErrorActionPreference = 'Stop'
+        Set-HostrunFirewall -Installed `$installed -Tighten $([int]$Tighten) -DisableSystem $([int]$DisableSystem)
+    } catch {
+        if (-not `$pubKey) { throw }
+        Write-St ("OK|FW:" + (`$_.Exception.Message -replace '[\r\n]+', ' '))
+        exit 0
+    }
     Write-St 'OK'
     exit 0
 } catch {
@@ -1021,44 +1198,96 @@ try {
     exit 1
 }
 "@
-        [IO.File]::WriteAllText($elevScript, $elevCode, (New-Object Text.UTF8Encoding($true)))
+}
 
-        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+function Test-HostrunAdmin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# 有公钥时一并配置 sshd，否则只升级旧防火墙规则。两种情况共用一次管理员授权。
+function Invoke-HostrunElevation([bool]$Force, [string]$PublicKey = '') {
+    $setup = [bool]$PublicKey
+    if (-not $setup -and $Action -in @('claude','shell')) { return }
+    $unattended = $Action -eq 'rebuild' -and $env:GC_PANEL -eq '1'
+    $interactive = $Action -eq 'hostrun' -and -not $Auto
+    $tighten = $setup
+    $disableSystem = $false
+    if (-not $setup -or $interactive) {
+        $rules = @(Get-HostrunFirewallState $interactive)
+        $gc = $rules | Where-Object { $_.Name -eq 'GoldCage-OpenSSH-In-TCP' }
+        if (-not $setup) { $tighten = Test-SshRuleWide $gc }
+        $system = $rules | Where-Object { $_.Name -eq 'OpenSSH-Server-In-TCP' }
+        if ($interactive -and $gc -and (Test-OpenSshRulePublic $system)) {
+            Write-Host '  Windows 自带的规则允许同一网络里的任何设备连接本机 22 端口。如果你会从其他设备用 SSH 登录这台电脑，请保留它。' -ForegroundColor Yellow
+            $disableSystem = (Read-Host '  关闭这条 Windows 规则吗？(y/N，回车保留)') -match '^(y|yes|是)$'
+        }
+    }
+    if (-not $tighten -and -not $disableSystem) { return }
+    if ($unattended) {
+        Write-Host '  宿主机互通需要管理员授权，请稍后双击 windows\hostrun.bat 修复。' -ForegroundColor Yellow
+        return $false
+    }
+
+    # 全部启动时，防火墙更新失败也只提示一次，各环境仍可单独授权公钥。
+    if ($Action -eq 'start' -and $pickedInst -eq 'all') {
+        if (-not $setup -and $script:SshFirewallAttempted) { return }
+        $script:SshFirewallAttempted = $true
+    }
+    $marker = Join-Path $env:LOCALAPPDATA 'GoldCage\ssh-firewall-declined'
+    $warning = '  ! SSH 防火墙规则仍对外开放，请双击 windows\hostrun.bat 修复。'
+    if (-not $setup -and -not $Force -and [IO.File]::Exists($marker)) {
+        Write-Host $warning -ForegroundColor Yellow
+        return
+    }
+    $statusFile = Join-Path $env:TEMP ("goldcage-sshd-" + [guid]::NewGuid() + ".txt")
+    $elevScript = [IO.Path]::ChangeExtension($statusFile, '.ps1')
+    try {
+        $code = New-HostrunElevatedScript $statusFile $PublicKey $tighten $disableSystem
+        [IO.File]::WriteAllText($elevScript, $code, (New-Object Text.UTF8Encoding($true)))
         $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-        if ($isAdmin) {
-            & $psExe -NoProfile -ExecutionPolicy Bypass -File $elevScript
+        if (Test-HostrunAdmin) {
+            & $psExe -NoProfile -ExecutionPolicy Bypass -File $elevScript | Out-Host
         } else {
-            Write-Host "  请在弹出的 Windows 管理员授权框中点击「是」，以自动开启本机 OpenSSH 服务与容器免密登录..." -ForegroundColor Yellow
+            if ($setup) {
+                Write-Host '  请在弹出的 Windows 管理员授权框中点击「是」，以自动开启本机 OpenSSH 服务与容器免密登录...' -ForegroundColor Yellow
+            } else {
+                Write-Host '  正在收紧 SSH 防火墙规则，请在管理员授权框中点击「是」。'
+            }
             try {
                 Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $elevScript + '"')) -Verb RunAs -Wait -ErrorAction Stop
             } catch {
-                Remove-Item -LiteralPath $elevScript, $statusFile -Force -ErrorAction SilentlyContinue
-                Write-Host "  ! 未授予管理员权限，暂未开启宿主机 SSH 互通（桌面仍可正常使用；需要时双击 windows\hostrun.bat 即可开启）。" -ForegroundColor Yellow
-                return
+                $reason = $_.Exception.GetBaseException()
+                if ($reason.NativeErrorCode -ne 1223 -and -not $reason.Message.Contains(([ComponentModel.Win32Exception]::new(1223)).Message)) { throw }
+                if ($tighten) {
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($marker))
+                    [IO.File]::WriteAllText($marker, '')
+                }
+                if ($setup) { Write-Host '  ! 未授予管理员权限，请稍后双击 windows\hostrun.bat 开启宿主机互通。' -ForegroundColor Yellow }
+                else { Write-Host $warning -ForegroundColor Yellow }
+                return $false
             }
         }
 
-        $st = if (Test-Path -LiteralPath $statusFile) { ([IO.File]::ReadAllText($statusFile)).Trim() } else { '' }
-        Remove-Item -LiteralPath $elevScript, $statusFile -Force -ErrorAction SilentlyContinue
-        if ($st -ne 'OK') {
-            Write-Host "  ! Windows OpenSSH 自动配置未完成：$st" -ForegroundColor Yellow
-            Write-Host "    排查后可双击 windows\hostrun.bat 重新打通。" -ForegroundColor Yellow
-            return
+        if (-not [IO.File]::Exists($statusFile)) { throw '未收到管理员脚本的执行结果' }
+        $st = [IO.File]::ReadAllText($statusFile).Trim()
+        if ($setup -and $st -match '^OK\|FW:(.*)$') {
+            Write-Host "  ! SSH 防火墙规则更新失败：$($Matches[1])" -ForegroundColor Yellow
+            return $true
         }
-        Write-Host "  ✓ Windows OpenSSH 服务与容器公钥授权已完成" -ForegroundColor Green
-    }
-
-    $mapArgs = @()
-    $d = Get-EnvValue 'SKILLS_DIR';    if ($d) { $mapArgs += @('--map', "/skills=$d") }
-    $d = Get-EnvValue 'DESKTOP_DIR';   if ($d) { $mapArgs += @('--map', "/workspace/Desktop=$d") }
-    $d = Get-EnvValue 'DOWNLOADS_DIR'; if ($d) { $mapArgs += @('--map', "/workspace/Downloads=$d") }
-    $d = Get-EnvValue 'CODE_DIR';      if ($d) { $mapArgs += @('--map', "/workspace/code=$d") }
-
-    Invoke-Compose exec -T -u abc desktop /usr/local/bin/box-hostrun-setup --host-user $env:USERNAME @mapArgs
-    if ($LASTEXITCODE -eq 0) {
-        if ($hr -eq '0') { Set-EnvValue 'HOSTRUN_ENABLED' '1' }
-    } else {
-        Write-Host "  ! hostrun 容器侧自检未通过，可根据上方提示排查后双击 windows\hostrun.bat 重试" -ForegroundColor Yellow
+        if ($st -ne 'OK') { throw $st }
+        if ($tighten -and [IO.File]::Exists($marker)) { [IO.File]::Delete($marker) }
+        if ($setup) { Write-Host '  ✓ Windows OpenSSH 服务与容器公钥授权已完成' -ForegroundColor Green }
+        else { Write-Host '  ✓ SSH 防火墙规则已更新' -ForegroundColor Green }
+        return $true
+    } catch {
+        Write-Host "  ! Windows OpenSSH 自动配置未完成：$($_.Exception.Message)" -ForegroundColor Yellow
+        # 防火墙服务停用等情况下每次都会失败，记下来，避免每次启动都弹授权框。
+        if ($tighten -and -not $setup) {
+            try { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($marker)); [IO.File]::WriteAllText($marker, '') } catch { }
+        }
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $elevScript, $statusFile -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -2309,7 +2538,8 @@ function Start-Box([bool]$OpenBrowser = $true) {
         if ($failure) { Fail $failure }
         break
     }
-    Ensure-Hostrun $refreshDirs
+    # hostrun.bat 随后会强制刷新一次，避免重复询问和提权。
+    if ($Action -ne 'hostrun') { Ensure-Hostrun $refreshDirs }
     if ($OpenBrowser) {
         Open-Desktop $url
         Write-Host "GoldCage 已启动：$url（建议用 Chrome 或 Edge 打开，剪贴板才能双向使用）" -ForegroundColor Green
