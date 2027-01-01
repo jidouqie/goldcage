@@ -199,12 +199,19 @@ host_path_of() {
   esac
 
   # 3) WSL 2 9p drvfs 挂载参数中带 path=C:\...
+  #    注意：盘符在 opts 的 path= 里，而共享子路径在 mountinfo 的 root 字段（field 4）。
+  #    只取 path= 会退化成盘符根（如 D:/），必须拼上 root 子路径才是完整宿主机目录。
   case "$opts" in
     *path=[A-Za-z]:*)
       rest="${opts#*path=}"
       rest="${rest%%;*}"
       rest="${rest%%,*}"
-      norm_host_path "$rest"
+      drv="$(norm_host_path "$rest")"
+      if [ -n "$root" ] && [ "$root" != "/" ]; then
+        printf '%s%s' "${drv%/}" "$root"
+      else
+        printf '%s' "$drv"
+      fi
       return 0 ;;
   esac
 
@@ -320,6 +327,9 @@ HOST_LOGIN_SHELL="cmd"
 if [ "$HOST_OS" = "windows" ]; then
   LOGIN_PROBE=$(ssh -n -o BatchMode=yes "$ALIAS" 'echo $PSVersionTable' 2>/dev/null | tr -d '\r' || true)
   case "$LOGIN_PROBE" in
+    # cmd.exe 会把 $PSVersionTable 原样回显（字符串里恰好含 PSVersion），必须先精确排除，
+    # 否则误判为 PowerShell 后追加的 "; exit $LASTEXITCODE" 会被 cmd 整段塞进 -File 参数导致 setup 失败
+    '$PSVersionTable'*) HOST_LOGIN_SHELL="cmd" ;;
     *PSVersion*|*Hashtable*) HOST_LOGIN_SHELL="powershell" ;;
   esac
 fi
