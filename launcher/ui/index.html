@@ -1554,17 +1554,20 @@ function setDirInputs(prefix, values) {
   }
 }
 
-function bindDirControls(dialog, prefix) {
+function bindDirControls(dialog, prefix, onEdit = () => {}) {
+  $(prefix + "DirsFieldset").addEventListener("input", onEdit);
   dialog.addEventListener("click", async event => {
     const fillBtn = event.target.closest(`[data-dirs-fill="${prefix}"]`);
     if (fillBtn) {
       setDirInputs(prefix, defaultDirs());
+      onEdit();
       dialog.querySelector(".form-error").hidden = true;
       return;
     }
     const clearBtn = event.target.closest(`[data-dirs-clear="${prefix}"]`);
     if (clearBtn) {
       setDirInputs(prefix, {});
+      onEdit();
       dialog.querySelector(".form-error").hidden = true;
       return;
     }
@@ -1580,6 +1583,7 @@ function bindDirControls(dialog, prefix) {
       if (!dialog.open) return;
       if (!res.cancelled && res.path) {
         input.value = res.path;
+        onEdit();
         clearInvalid(input);
         dialog.querySelector(".form-error").hidden = true;
       }
@@ -1923,7 +1927,7 @@ function outletFields(item) {
     ${!item ? `
       <label class="row host between">
         <span><strong>宿主机算力互通（SSH）</strong><br>
-          <span class="small muted">开启后容器可通过 SSH 使用本机编译与转码算力；关闭则切为纯隔离（默认同时清空下方映射文件夹）。</span>
+          <span class="small muted">开启后容器可通过 SSH 在本机执行编译、转码等命令。关闭时会清空下方映射，之后仍可单独选择要共享的文件夹。</span>
         </span>
         <input type="checkbox" id="hostrun" role="switch" checked>
       </label>
@@ -2028,13 +2032,19 @@ function outletDialog(trigger, item = null) {
   }
 
   if (!item) {
-    bindDirControls(dialog, "new");
+    // 关闭 SSH 时清空映射。只有期间未编辑目录，重新开启时才恢复原选择。
+    let previousDirs = null;
+    bindDirControls(dialog, "new", () => { previousDirs = null; });
     const hrBox = $("hostrun");
-    if (hrBox) {
-      hrBox.onchange = () => {
-        setDirInputs("new", hrBox.checked ? defaultDirs() : {});
-      };
-    }
+    hrBox.onchange = () => {
+      if (!hrBox.checked) {
+        previousDirs = readDirInputs("new");
+        setDirInputs("new", {});
+      } else if (previousDirs) {
+        setDirInputs("new", previousDirs);
+        previousDirs = null;
+      }
+    };
   }
   syncMode();
   dialog.addEventListener("input", event => {
