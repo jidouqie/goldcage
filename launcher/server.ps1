@@ -2066,7 +2066,13 @@ if (`$res -eq [System.Windows.Forms.DialogResult]::OK -and `$dlg.SelectedPath) {
                     Send-JsonResponse $stream '200 OK' @{ ok = $true }
                 } elseif ($act -eq 'box-check') {
                     $out = (& docker compose -p $proj --env-file $ef -f compose.yaml exec -T -u root desktop /usr/local/bin/box-check 2>&1) -join "`n"
-                    Send-JsonResponse $stream '200 OK' @{ ok = $true; output = $out }
+                    if ([string]::IsNullOrWhiteSpace($out)) {
+                        Send-JsonResponse $stream '200 OK' @{ ok = $false; error = '未收到自检报告，请确认桌面已启动后重试' }
+                    } elseif ($LASTEXITCODE -ne 0) {
+                        Send-JsonResponse $stream '200 OK' @{ ok = $false; error = $out }
+                    } else {
+                        Send-JsonResponse $stream '200 OK' @{ ok = $true; output = $out }
+                    }
                 } elseif ($act -eq 'delete') {
                     if (([string]$jb.confirm_name) -ne $inst) {
                         Send-JsonResponse $stream '200 OK' @{ ok = $false; error = '环境名确认不一致' }
